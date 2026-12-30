@@ -140,6 +140,7 @@ def test_stage2_matches_independent_reference_oracle_exactly(tmp_path: Path) -> 
         {"ie": 6, "letE": {"name": 0, "type": 0, "value": 5, "body": 2, "nondep": False}},
         {"axiom": {"name": 1, "levelParams": [], "type": 0, "isUnsafe": False}},
         {"axiom": {"name": 3, "levelParams": [], "type": 0, "isUnsafe": False}},
+        {"def": {"name": 5, "levelParams": [], "type": 0, "value": 0, "hints": {"regular": 1}, "safety": "safe"}},
         {"def": {"name": 7, "levelParams": [], "type": 0, "value": 5, "hints": {"regular": 1}, "safety": "safe"}},
         {"inductive": {
             "types": [{"name": 11, "levelParams": [], "type": 0, "isUnsafe": False}],
@@ -279,3 +280,136 @@ def test_fail_closed_paths_mathlib_collision_and_decl_list(tmp_path: Path) -> No
     decl_file.write_text("AlgebraicGeometry.MyCustomLocalDef\n", encoding="utf-8")
     exact_ids = load_decl_list(decl_file)
     assert classify_target_scope("AlgebraicGeometry.MyCustomLocalDef", challenge_ids=exact_ids, project_namespaces=proj_ns) == "challenge"
+
+
+def test_cutoff_zst_incomplete_tail_and_multiframe(tmp_path: Path) -> None:
+    """Verify cut-off zstd frames & truncated trailing JSON lines fail, while valid final lines & multi-frame zst succeed."""
+    import orjson
+    import pytest
+
+    cctx = zstd.ZstdCompressor(level=1)
+    # 1. Valid final line with NO trailing newline must be parsed (not silently dropped)
+    rec1 = json.dumps({"in": 1, "str": {"pre": 0, "str": "propext"}}).encode()
+    rec2 = json.dumps({"ie": 0, "sort": 0}).encode()
+    rec3 = json.dumps({"axiom": {"name": 1, "levelParams": [], "type": 0}}).encode()
+    no_nl_zst = tmp_path / "no_nl.ndjson.zst"
+    no_nl_zst.write_bytes(cctx.compress(b"\n".join([rec1, rec2, rec3])))  # no trailing \n
+    p1 = pass1_build_flat_dag(no_nl_zst, tmp_path / "dag_nonl", max_ram_gb=8.0, expected_compressed_sha256="", expected_uncompressed_sha256="")
+    assert p1["declarations_extracted"] == 1 and p1["axioms_in_export"] == ["propext"]
+
+    # 2. Multi-frame zstd (two concatenated frames) must read BOTH frames
+    mf_zst = tmp_path / "multiframe.ndjson.zst"
+    mf_zst.write_bytes(cctx.compress(rec1 + b"\n" + rec2 + b"\n") + cctx.compress(rec3 + b"\n"))
+    p1_mf = pass1_build_flat_dag(mf_zst, tmp_path / "dag_mf", max_ram_gb=8.0, expected_compressed_sha256="", expected_uncompressed_sha256="")
+    assert p1_mf["declarations_extracted"] == 1
+
+    # 3. Truncated mid-JSON trailing line must raise JSONDecodeError
+    bad_tail_zst = tmp_path / "bad_tail.ndjson.zst"
+    bad_tail_zst.write_bytes(cctx.compress(rec1 + b"\n" + b'{"ie": 0, "sor'))
+    with pytest.raises(orjson.JSONDecodeError):
+        pass1_build_flat_dag(bad_tail_zst, tmp_path / "dag_badtail", max_ram_gb=8.0, expected_compressed_sha256="", expected_uncompressed_sha256="")
+
+    # 4. Truncated zstd frame must raise ZstdError
+    raw_zst = cctx.compress(rec1 + b"\n" + rec2 + b"\n" + rec3 + b"\n")
+    trunc_zst = tmp_path / "trunc.ndjson.zst"
+    trunc_zst.write_bytes(raw_zst[:-5])
+    with pytest.raises(zstd.ZstdError):
+        pass1_build_flat_dag(trunc_zst, tmp_path / "dag_trunc", max_ram_gb=8.0, expected_compressed_sha256="", expected_uncompressed_sha256="")
+
+
+def test_missing_dependency_returns_incomplete(tmp_path: Path) -> None:
+    """Verify a dangling edge to a missing declaration returns status='incomplete' and axioms_strictly_allowed=False."""
+    from lean4export_dag.stream import init_schema, _ensure_stage2_columns
+
+    db_path = tmp_path / "incomplete.duckdb"
+    con = duckdb.connect(str(db_path))
+    try:
+        init_schema(con)
+        _ensure_stage2_columns(con)
+        con.execute("""
+            INSERT INTO declarations (decl_id, module_path, wing_folder, kind, signature_text, content_sha256, source_file, line_start, line_end, ingest_stage, safety, hints)
+            VALUES ('MyThm', 'MyThm', 'MyThm', 'theorem', 'theorem MyThm', NULL, 'MyThm.lean', 0, 0, 2, 'safe', '');
+        """)
+        con.execute("""
+            INSERT INTO dep_edges (src_decl_id, dst_decl_id, edge_type, crosses_wing, edge_source, edge_role, target_scope)
+            VALUES ('MyThm', 'Ghost.MissingDef', 'kernel_value', FALSE, 'stage2_kernel_ndjson', 'value', 'gln');
+        """)
+        res = compute_graph_only_axioms(con, "MyThm")
+        assert res["found"] is True
+        assert res["status"] == "incomplete"
+        assert res["missing_dependencies"] == ["Ghost.MissingDef"]
+        assert res["axioms_verified_via_graph_traversal"] is False
+        assert res["axioms_strictly_allowed"] is False
+    finally:
+        con.close()
+
+
+def test_cli_fails_on_sorryAx_and_missing_target_and_reports_three_outcomes(tmp_path: Path) -> None:
+    """Verify CLI fails on sorryAx & missing --targets, returns not_checked without --targets, and passes with clean --targets."""
+    from lean4export_dag.stream import main
+
+    cctx = zstd.ZstdCompressor(level=1)
+
+    # Export A: contains sorryAx
+    sorry_recs = [
+        {"in": 1, "str": {"pre": 0, "str": "sorryAx"}},
+        {"in": 2, "str": {"pre": 0, "str": "BrokenThm"}},
+        {"ie": 0, "sort": 0},
+        {"ie": 1, "const": {"name": 1, "us": []}},
+        {"axiom": {"name": 1, "levelParams": [], "type": 0}},
+        {"thm": {"name": 2, "levelParams": [], "type": 0, "value": 1}},
+    ]
+    sorry_zst = tmp_path / "sorry.ndjson.zst"
+    sorry_zst.write_bytes(cctx.compress(("\n".join(json.dumps(r) for r in sorry_recs) + "\n").encode()))
+    rep_sorry = tmp_path / "rep_sorry.json"
+    rc_sorry = main([
+        "--zst-path", str(sorry_zst), "--dag-dir", str(tmp_path / "dag_s"),
+        "--db-path", str(tmp_path / "s.duckdb"), "--parquet-dir", str(tmp_path / "pq_s"),
+        "--report-path", str(rep_sorry), "--workers", "1",
+    ])
+    assert rc_sorry == 1
+    assert json.loads(rep_sorry.read_text())["overall_status"] == "failed"
+
+    # Export B: clean export (propext only)
+    clean_recs = [
+        {"in": 1, "str": {"pre": 0, "str": "propext"}},
+        {"in": 2, "str": {"pre": 0, "str": "CleanThm"}},
+        {"ie": 0, "sort": 0},
+        {"ie": 1, "const": {"name": 1, "us": []}},
+        {"axiom": {"name": 1, "levelParams": [], "type": 0}},
+        {"thm": {"name": 2, "levelParams": [], "type": 0, "value": 1}},
+    ]
+    clean_zst = tmp_path / "clean.ndjson.zst"
+    clean_zst.write_bytes(cctx.compress(("\n".join(json.dumps(r) for r in clean_recs) + "\n").encode()))
+
+    # B1: missing --targets -> exit 1 (failed)
+    rep_miss = tmp_path / "rep_miss.json"
+    rc_miss = main([
+        "--zst-path", str(clean_zst), "--dag-dir", str(tmp_path / "dag_m"),
+        "--db-path", str(tmp_path / "m.duckdb"), "--parquet-dir", str(tmp_path / "pq_m"),
+        "--report-path", str(rep_miss), "--workers", "1", "--targets", "NoSuch.Thm",
+    ])
+    assert rc_miss == 1
+    assert json.loads(rep_miss.read_text())["target_check_status"] == "failed"
+
+    # B2: no --targets -> exit 0 with explicit not_checked + whole_file_axioms_ok=True
+    rep_nc = tmp_path / "rep_nc.json"
+    rc_nc = main([
+        "--zst-path", str(clean_zst), "--dag-dir", str(tmp_path / "dag_nc"),
+        "--db-path", str(tmp_path / "nc.duckdb"), "--parquet-dir", str(tmp_path / "pq_nc"),
+        "--report-path", str(rep_nc), "--workers", "1",
+    ])
+    assert rc_nc == 0
+    nc_data = json.loads(rep_nc.read_text())
+    assert nc_data["overall_status"] == "not_checked"
+    assert nc_data["whole_file_axioms_ok"] is True
+
+    # B3: valid --targets CleanThm -> exit 0 with overall_status='passed'
+    rep_ok = tmp_path / "rep_ok.json"
+    rc_ok = main([
+        "--zst-path", str(clean_zst), "--dag-dir", str(tmp_path / "dag_ok"),
+        "--db-path", str(tmp_path / "ok.duckdb"), "--parquet-dir", str(tmp_path / "pq_ok"),
+        "--report-path", str(rep_ok), "--workers", "1", "--targets", "CleanThm",
+    ])
+    assert rc_ok == 0
+    assert json.loads(rep_ok.read_text())["overall_status"] == "passed"

@@ -5,7 +5,7 @@ Lossless, bounded-RAM streaming extractor for **Lean 4 `lean4export 3.1.0` `.ndj
 ## Why Use `lean4export-dag`?
 Standalone kernel checkers (such as Lean's paranoid kernel and `nanoda`) verify that proofs typecheck, **not** whether the theorem statements in a 37,779-line `Challenge.lean` mean what their names suggest. `lean4export-dag` converts massive `lean4export 3.1.0` `.ndjson.zst` exports (e.g. `constantterm/gln`'s `Results-solution.ndjson.zst` at **12.19 GB compressed / 99.74 GB uncompressed / 1.71 billion lines**) into a queryable DuckDB/Parquet dependency graph so reviewers can trace **every definition a theorem statement depends on** (`compute_statement_cone`), as well as compute graph-only transitive axioms (`compute_graph_only_axioms`).
 
-Pass `--decl-list <names-Results.txt|comparator.json>` (recommended for exact declaration-level scope tagging without prefix collisions) and optionally `--project-root <path-to-lean-repo>`. Use a fresh DuckDB file when upgrading from earlier builds.
+Pass `--decl-list <decls.txt>` (a newline-delimited list of exact project/challenge declaration IDs extracted from Lean—note that `comparator.json` only lists theorem names and omits definitions) and optionally `--project-root <path-to-lean-repo>`. Use a fresh DuckDB file when upgrading from earlier builds.
 
 `lean4export-dag` uses a two-pass flat binary representation (**9 bytes per `ie` node**):
 - **Pass 1 (Single-pass zstd stream + on-the-fly SHA-256):**
@@ -40,8 +40,20 @@ pytest -v
 Run against a `lean4export 3.1.0` `.ndjson.zst` archive:
 
 ```bash
-lean4export-dag --zst path/to/Results-solution.ndjson.zst --db lean4export.duckdb --workers 4
+lean4export-dag \
+  --zst-path path/to/Results-solution.ndjson.zst \
+  --db-path lean4export.duckdb \
+  --project-root path/to/gln \
+  --expected-sha256 c3072ccce91fe4e6e9cd4019a5508ec39d721cca6058f24f0f20f2fb586dc5c7 \
+  --targets Results.grandRiemann Results.shtukas_definition \
+  --workers 4
 ```
+
+### Status Outcomes
+The JSON report emits explicit outcomes rather than silent passes:
+- `overall_status = "passed"`: whole-file axioms & safety passed (`axioms_in_export ⊆ {propext, Classical.choice, Quot.sound}`, `0` `unsafe`/`partial`), `0` `ie` lookup misses, and every `--targets` declaration was found with `0` missing dependencies and strictly allowed transitive axioms.
+- `overall_status = "not_checked"`: no `--targets` were supplied; whole-file axiom & safety checks still ran (any `sorryAx` or non-standard axiom in the export still fails with exit code `1`).
+- `overall_status = "incomplete"` / `"failed"`: exit code `1` (missing target, missing dependency in `dep_edges`, disallowed axiom such as `sorryAx`, hash mismatch, or truncated stream).
 
 ## License
 MIT — authored by [LostInIntrospection](https://github.com/LostInIntrospection).

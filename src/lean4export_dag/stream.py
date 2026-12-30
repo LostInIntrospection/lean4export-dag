@@ -538,22 +538,47 @@ def pass1_build_flat_dag(
     try:
         with zst_path.open("rb") as fh:
             dctx = zstd.ZstdDecompressor()
-            with dctx.stream_reader(fh, read_size=read_size) as reader:
-                tail = b""
-                while True:
-                    chunk = reader.read(read_size)
-                    if not chunk:
+            dobj = dctx.decompressobj()
+            tail = b""
+            eof_reached = False
+            while True:
+                raw_chunk = fh.read(read_size)
+                if not raw_chunk:
+                    if not dobj.eof:
+                        raise zstd.ZstdError("Truncated zstd stream: unexpected EOF before end of frame")
+                    eof_reached = True
+                    if not tail or max_uncompressed_bytes > 0:
                         break
-                    uncompressed_hasher.update(chunk)
-                    total_bytes += len(chunk)
+                    chunks = [b""]
+                else:
+                    chunks = []
+                    buf_in = raw_chunk
+                    while buf_in:
+                        out_chunk = dobj.decompress(buf_in)
+                        if out_chunk:
+                            chunks.append(out_chunk)
+                        if dobj.eof:
+                            buf_in = dobj.unused_data
+                            if buf_in:
+                                dobj = dctx.decompressobj()
+                        else:
+                            buf_in = b""
 
-                    buf = tail + chunk
-                    last_nl = buf.rfind(b"\n")
-                    if last_nl == -1:
-                        tail = buf
-                        continue
-                    lines = buf[:last_nl].split(b"\n")
-                    tail = buf[last_nl + 1 :]
+                for chunk in chunks:
+                    if eof_reached:
+                        lines = [tail]
+                        tail = b""
+                    else:
+                        uncompressed_hasher.update(chunk)
+                        total_bytes += len(chunk)
+
+                        buf = tail + chunk
+                        last_nl = buf.rfind(b"\n")
+                        if last_nl == -1:
+                            tail = buf
+                            continue
+                        lines = buf[:last_nl].split(b"\n")
+                        tail = buf[last_nl + 1 :]
                     total_lines += len(lines)
 
                     for ln in lines:
@@ -684,8 +709,10 @@ def pass1_build_flat_dag(
                                 f"Pass 1 RAM gate breached: {cur_gb:.2f} GB > {max_ram_gb:.2f} GB cap"
                             )
 
-                    if max_uncompressed_bytes > 0 and total_bytes >= max_uncompressed_bytes:
+                    if eof_reached or (max_uncompressed_bytes > 0 and total_bytes >= max_uncompressed_bytes):
                         break
+                if eof_reached or (max_uncompressed_bytes > 0 and total_bytes >= max_uncompressed_bytes):
+                    break
     finally:
         _flush_ie_buffers()
         f_tag.close()
@@ -1209,7 +1236,9 @@ def compute_graph_only_axioms(
         return {
             "decl_id": decl_id,
             "found": False,
+            "status": "failed",
             "axioms": [],
+            "missing_dependencies": [],
             "axioms_verified_via_graph_traversal": False,
             "axioms_strictly_allowed": False,
             "unsafe_or_partial": [],
@@ -1227,21 +1256,35 @@ def compute_graph_only_axioms(
               ON e.src_decl_id = r.decl_id
              AND e.edge_source = 'stage2_kernel_ndjson'
         )
-        SELECT d.decl_id, d.kind, d.safety
+        SELECT r.decl_id, d.kind, d.safety
         FROM reach r
-        JOIN declarations d ON d.decl_id = r.decl_id
-        WHERE d.kind = 'axiom' OR d.safety IN ('unsafe', 'partial');
+        LEFT JOIN declarations d ON d.decl_id = r.decl_id
+        WHERE d.decl_id IS NULL OR d.kind = 'axiom' OR d.safety IN ('unsafe', 'partial');
         """,
         [decl_id],
     ).fetchall()
+    missing_deps = sorted({r[0] for r in rows if r[1] is None})
     axioms = sorted({r[0] for r in rows if r[1] == "axiom"})
     unsafe_or_partial = sorted({r[0] for r in rows if r[2] in ("unsafe", "partial")})
+    strictly_allowed = (
+        len(missing_deps) == 0
+        and len(unsafe_or_partial) == 0
+        and set(axioms).issubset(ALLOWED_AXIOMS)
+    )
+    if missing_deps:
+        status = "incomplete"
+    elif strictly_allowed:
+        status = "passed"
+    else:
+        status = "failed"
     return {
         "decl_id": decl_id,
         "found": True,
+        "status": status,
         "axioms": axioms,
-        "axioms_verified_via_graph_traversal": True,
-        "axioms_strictly_allowed": set(axioms).issubset(ALLOWED_AXIOMS) and len(unsafe_or_partial) == 0,
+        "missing_dependencies": missing_deps,
+        "axioms_verified_via_graph_traversal": len(missing_deps) == 0,
+        "axioms_strictly_allowed": strictly_allowed,
         "unsafe_or_partial": unsafe_or_partial,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
     }
@@ -1317,7 +1360,8 @@ def compute_stage1_vs_stage2_cone_diff(
     try:
         for target in targets:
             t0 = time.perf_counter()
-            stmt_nodes = compute_statement_cone(conn, target, max_depth=64, limit=5000)
+            cone_res = compute_statement_cone_checked(conn, target, max_depth=64, limit=5000)
+            stmt_nodes = cone_res["nodes"]
             stmt_ms = round((time.perf_counter() - t0) * 1000, 1)
             ax_info = compute_graph_only_axioms(conn, target)
 
@@ -1335,7 +1379,9 @@ def compute_stage1_vs_stage2_cone_diff(
                     "wings": b.get("cone_wings", []),
                 },
                 "stage2_statement_cone": {
+                    "found": cone_res["found"],
                     "cone_count": len(s2_set),
+                    "truncated": cone_res["truncated"],
                     "cone_ms": stmt_ms,
                     "wings": s2_wings,
                     "simp_or_proof_leaks": len(simp_leaks),
@@ -1355,22 +1401,24 @@ def compute_stage1_vs_stage2_cone_diff(
     return report
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Lossless Stage 2 9-byte/node lean4export DAG extractor (lossless 9B/node).")
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Lossless 9-byte/node lean4export 3.1.0 DAG extractor.")
     parser.add_argument("--zst-path", type=Path, default=DEFAULT_LEDGER_DIR / "Results-solution.ndjson.zst")
     parser.add_argument("--dag-dir", type=Path, default=DEFAULT_DAG_DIR)
     parser.add_argument("--db-path", type=Path, default=DEFAULT_DB_PATH)
     parser.add_argument("--parquet-dir", type=Path, default=DEFAULT_PARQUET_DIR)
+    parser.add_argument("--report-path", type=Path, default=None, help="Optional JSON report output path.")
     parser.add_argument("--max-ram-gb", type=float, default=32.0)
     parser.add_argument("--max-uncompressed-mb", type=int, default=0)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--project-root", type=Path, default=None, help="Lean project root to discover project namespaces dynamically.")
     parser.add_argument("--challenge-file", type=Path, default=None, help="Optional Challenge.lean file to include in namespace discovery.")
-    parser.add_argument("--decl-list", type=Path, default=None, help="Exact declaration-ID allowlist (.txt or comparator.json) for target_scope='challenge'.")
+    parser.add_argument("--decl-list", type=Path, default=None, help="Exact declaration-ID allowlist (.txt or JSON list) for target_scope='challenge'.")
+    parser.add_argument("--targets", nargs="*", default=None, help="Specific theorem declaration IDs to verify; fails if any target is missing or uses disallowed axioms.")
     parser.add_argument("--expected-sha256", type=str, default=None, help="Optional expected uncompressed SHA-256 hex digest.")
     parser.add_argument("--skip-pass1", action="store_true")
     parser.add_argument("--skip-duckdb", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     p1_report = None
     if not args.skip_pass1:
@@ -1380,6 +1428,7 @@ def main() -> int:
             max_ram_gb=args.max_ram_gb,
             max_uncompressed_bytes=args.max_uncompressed_mb * 1024 * 1024 if args.max_uncompressed_mb > 0 else 0,
             expected_uncompressed_sha256=args.expected_sha256 or "",
+            expected_compressed_sha256="",
         )
 
     p2_report = pass2_resolve_mmap_dag(
@@ -1394,37 +1443,61 @@ def main() -> int:
 
     duck_report = None
     cone_diff = None
+    target_check_status = "not_checked"
     if not args.skip_duckdb and args.max_uncompressed_mb == 0:
         duck_report = load_stage2_parquet_into_duckdb(
             db_path=args.db_path,
             parquet_dir=args.parquet_dir,
         )
-        cone_diff = compute_stage1_vs_stage2_cone_diff(db_path=args.db_path)
+        if args.targets:
+            cone_diff = compute_stage1_vs_stage2_cone_diff(
+                db_path=args.db_path,
+                targets=tuple(args.targets),
+            )
+            statuses = [cone_diff[t]["stage2_graph_axioms"]["status"] for t in args.targets]
+            if any(s == "failed" for s in statuses):
+                target_check_status = "failed"
+            elif any(s == "incomplete" for s in statuses):
+                target_check_status = "incomplete"
+            else:
+                target_check_status = "passed"
+
+    # Whole-file axiom & safety gate (always enforced when Pass 1 ran!)
+    whole_file_ok = True
+    if p1_report is not None:
+        whole_file_ok = (
+            p1_report["ram_gate_passed"] is True
+            and p1_report["uncompressed_sha256_verified"] is not False
+            and p1_report["axioms_strictly_allowed"] is True
+            and p1_report["unsafe_or_partial_count"] == 0
+        )
+
+    if not whole_file_ok or p2_report["ie_lookup_misses"] != 0 or target_check_status in ("failed", "incomplete"):
+        overall_status = "failed" if (not whole_file_ok or p2_report["ie_lookup_misses"] != 0 or target_check_status == "failed") else "incomplete"
+    elif target_check_status == "passed":
+        overall_status = "passed"
+    else:
+        overall_status = "not_checked"
 
     full = {
+        "overall_status": overall_status,
+        "target_check_status": target_check_status,
+        "whole_file_axioms_ok": whole_file_ok,
         "pass1_flat_dag": p1_report,
         "pass2_mmap_dfs": p2_report,
         "duckdb_load": duck_report,
-        "stage1_vs_stage2_cone_diff": cone_diff,
+        "target_checks": cone_diff,
     }
-    out_file = REPO_ROOT / "warehouse" / (
-        "stage2_v2_sample_benchmark.json" if args.max_uncompressed_mb > 0 else "stage2_benchmark_report.json"
+    out_file = args.report_path or (
+        REPO_ROOT / "warehouse" / (
+            "stage2_v2_sample_benchmark.json" if args.max_uncompressed_mb > 0 else "stage2_benchmark_report.json"
+        )
     )
     out_file.parent.mkdir(parents=True, exist_ok=True)
     out_file.write_text(json.dumps(full, indent=2), encoding="utf-8")
     print(json.dumps(full, indent=2))
 
-    if args.max_uncompressed_mb == 0 and duck_report is not None and cone_diff is not None:
-        gr_ax = cone_diff["Results.grandRiemann"]["stage2_graph_axioms"]
-        sh_ax = cone_diff["Results.shtukas_definition"]["stage2_graph_axioms"]
-        ok = (
-            (p1_report is None or (p1_report["ram_gate_passed"] and p1_report["uncompressed_sha256_verified"] is not False))
-            and p2_report["ie_lookup_misses"] == 0
-            and (not gr_ax.get("found") or gr_ax["axioms_strictly_allowed"] is True)
-            and (not sh_ax.get("found") or sh_ax["axioms_strictly_allowed"] is True)
-        )
-        return 0 if ok else 1
-    return 0 if p2_report["ie_lookup_misses"] == 0 else 1
+    return 0 if overall_status in ("passed", "not_checked") else 1
 
 
 if __name__ == "__main__":
