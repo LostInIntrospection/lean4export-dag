@@ -2,8 +2,10 @@
 
 Lossless, bounded-RAM streaming extractor for **Lean 4 `lean4export 3.1.0` `.ndjson.zst`** kernel exports into partitioned Zstd Parquet and DuckDB, with **graph-only transitive axiom verification** and `edge_role` / `target_scope` separation.
 
-## Why 9 Bytes/Node?
-Large Lean 4 exports (such as `constantterm/gln`'s `Results-solution.ndjson.zst` at **12.19 GB compressed / 99.74 GB uncompressed / 1.71 billion lines**) heavily hash-cons `Expr` (`ie`) nodes across declarations. Naive single-pass heuristics miss ~96% of transitive constants, while loading all `ie` dicts in Python requires hundreds of gigabytes of RAM.
+## Why Use `lean4export-dag`?
+Standalone kernel checkers (such as Lean's paranoid kernel and `nanoda`) verify that proofs typecheck, **not** whether the theorem statements in a 37,779-line `Challenge.lean` mean what their names suggest. `lean4export-dag` converts massive `lean4export 3.1.0` `.ndjson.zst` exports (e.g. `constantterm/gln`'s `Results-solution.ndjson.zst` at **12.19 GB compressed / 99.74 GB uncompressed / 1.71 billion lines**) into a queryable DuckDB/Parquet dependency graph so reviewers can trace **every definition a theorem statement depends on** (`compute_statement_cone`), as well as compute graph-only transitive axioms (`compute_graph_only_axioms`).
+
+Pass `--project-root <path-to-lean-repo>` (or `--challenge-file Challenge.lean`) so project namespaces are discovered dynamically from source rather than relying on a static prefix list.
 
 `lean4export-dag` uses a two-pass flat binary representation (**9 bytes per `ie` node**):
 - **Pass 1 (Single-pass zstd stream + on-the-fly SHA-256):**

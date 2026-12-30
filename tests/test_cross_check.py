@@ -87,10 +87,13 @@ def _reference_read_lean4export(raw_ndjson: bytes) -> tuple[dict[str, dict[str, 
             edges[nm] = e - {nm}
         elif "inductive" in obj:
             ind = obj["inductive"]
+            ctors_by_induct: dict[int, set[str]] = {}
+            for ct in ind.get("ctors", []):
+                ctors_by_induct.setdefault(int(ct["induct"]), set()).add(names[ct["name"]])
             for tp in ind.get("types", []):
                 nm = names[tp["name"]]
                 decls[nm] = {"kind": "inductive"}
-                edges[nm] = fold_consts(tp["type"]) - {nm}
+                edges[nm] = (fold_consts(tp["type"]) | ctors_by_induct.get(int(tp["name"]), set())) - {nm}
             for ct in ind.get("ctors", []):
                 nm = names[ct["name"]]
                 decls[nm] = {"kind": "ctor"}
@@ -184,3 +187,58 @@ def test_stage2_matches_independent_reference_oracle_exactly(tmp_path: Path) -> 
         assert set(ref_axioms) == {"propext", "Classical.choice"}
     finally:
         conn.close()
+
+
+def test_dynamic_namespace_discovery_ctor_edges_and_null_cols(tmp_path: Path) -> None:
+    """Verify dynamic --project-root discovery, AlgebraicGeometry->mathlib, inductive->ctor edges, and NULL uncomputed cols."""
+    from lean4export_dag.stream import classify_target_scope, discover_project_namespaces
+
+    proj = tmp_path / "gln_mock"
+    (proj / "GrothendieckKatz").mkdir(parents=True)
+    (proj / "Challenge.lean").write_text(
+        "namespace CompletedLFunctionResults\ndef Aux : Prop := True\nend CompletedLFunctionResults\n",
+        encoding="utf-8",
+    )
+    proj_ns, ch_ns = discover_project_namespaces(project_root=proj)
+    assert "GrothendieckKatz" in proj_ns
+    assert "CompletedLFunctionResults" in proj_ns and "CompletedLFunctionResults" in ch_ns
+    assert classify_target_scope("GrothendieckKatz.Foo", project_namespaces=proj_ns) == "gln"
+    assert classify_target_scope("AlgebraicGeometry.Scheme", project_namespaces=proj_ns) == "mathlib"
+
+    records = [
+        {"meta": {"exporter": {"name": "lean4export", "version": "3.1.0"}}},
+        {"in": 1, "str": {"pre": 0, "str": "CustomAx"}},
+        {"in": 2, "str": {"pre": 0, "str": "MyInd"}},
+        {"in": 3, "str": {"pre": 2, "str": "mk"}},
+        {"in": 4, "str": {"pre": 0, "str": "MyThm"}},
+        {"ie": 1, "sort": 0},
+        {"ie": 2, "const": {"name": 1, "us": []}},
+        {"ie": 3, "const": {"name": 2, "us": []}},
+        {"axiom": {"name": 1, "levelParams": [], "type": 1}},
+        {"inductive": {
+            "types": [{"name": 2, "levelParams": [], "type": 1}],
+            "ctors": [{"name": 3, "levelParams": [], "type": 2, "induct": 2, "cidx": 0, "numParams": 0, "numFields": 0}],
+            "recs": [],
+        }},
+        {"thm": {"name": 4, "levelParams": [], "type": 3, "value": 3}},
+    ]
+    zst_path = tmp_path / "ctor_ax.ndjson.zst"
+    cctx = zstd.ZstdCompressor(level=1)
+    zst_path.write_bytes(cctx.compress(("\n".join(json.dumps(r) for r in records) + "\n").encode("utf-8")))
+
+    dag_dir = tmp_path / "dag"
+    pq_dir = tmp_path / "pq"
+    db_path = tmp_path / "test.duckdb"
+    pass1_build_flat_dag(zst_path, dag_dir, max_ram_gb=8.0)
+    pass2_resolve_mmap_dag(dag_dir, pq_dir, db_path=db_path, workers=1, project_root=proj)
+    load_stage2_parquet_into_duckdb(db_path=db_path, parquet_dir=pq_dir)
+
+    con = duckdb.connect(str(db_path), read_only=True)
+    try:
+        ax_col, sha_col = con.execute("SELECT axiom_set, content_sha256 FROM declarations WHERE decl_id = 'MyThm'").fetchone()
+        assert ax_col is None, f"Expected NULL for uncomputed axiom_set, got {ax_col}"
+        assert sha_col is None, f"Expected NULL for uncomputed content_sha256, got {sha_col}"
+        ax = compute_graph_only_axioms(con, "MyThm", max_depth=16)
+        assert ax["axioms"] == ["CustomAx"], f"inductive->ctor axiom missed: {ax}"
+    finally:
+        con.close()

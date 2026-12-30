@@ -52,7 +52,7 @@ CREATE TABLE IF NOT EXISTS declarations (
     kind                  VARCHAR NOT NULL,
     signature_text        VARCHAR NOT NULL,
     verbatim_code         VARCHAR,
-    content_sha256        VARCHAR NOT NULL,
+    content_sha256        VARCHAR,
     is_challenge_def      BOOLEAN NOT NULL DEFAULT FALSE,
     is_headline_result    BOOLEAN NOT NULL DEFAULT FALSE,
     is_compiler_generated BOOLEAN NOT NULL DEFAULT FALSE,
@@ -140,18 +140,63 @@ LEAN_CORE_ROOTS = frozenset({
     "id", "Function", "congrArg", "congrFun", "congr", "funext", "EqvGen", "Setoid",
 })
 
-# Known top-level gln repo namespaces (supplemented at runtime from DuckDB Stage 1)
+# Default fallback top-level namespaces when --project-root is not supplied.
+# Prefer passing --project-root <repo> (or --challenge-file Challenge.lean) so namespaces
+# are discovered dynamically from actual .lean files instead of relying on a static list.
 GLN_KNOWN_TOP_MODULES = frozenset({
     "AbcConjecture", "AbcFoundations", "AbcNumberFields", "AbelianMotives", "AbelianVarieties",
-    "AlgebraicGeometry", "AnabelianGeometry", "Arakelov", "ArthurParameters", "ArtinAllFields",
-    "ArtinConjecture", "ArtinGalois", "ArtinGaloisProofs", "ArtinSoluble", "AutomorphicForms",
-    "AutomorphicRepresentationsGL", "Challenge", "CharactersWithLocalConditions",
-    "FontaineMazurTheory", "ForMathlib", "Functoriality", "GaussianFoundations", "GaussianModel",
-    "GeneralLinearForms", "Hironaka", "LanglandsGroupUniqueness", "LocalCorrespondence",
-    "LocalLanglandsTheory", "MainClauses", "Motives", "PCurvature", "PadicHodge", "PadicHodgeTheory",
-    "PeriodRingTheory", "Reciprocity", "ReciprocityAllWeights", "Results", "SectionsAndComplements",
-    "ShtukaTheory", "SymplecticTransfer", "WeilDeligneTheory", "WittGaussValuation", "ZilberPink",
+    "AdelicSymplecticBasics", "AnabelianGeometry", "Arakelov", "ArchimedeanLanglandsParameter",
+    "ArchimedeanWeilGroup", "ArthurParameters", "ArtinAllFields", "ArtinAllFieldsLemmas",
+    "ArtinAllFieldsProofs", "ArtinConjecture", "ArtinGalois", "ArtinGaloisProofs",
+    "ArtinSatoTate", "ArtinSoluble", "AutomorphicForms", "AutomorphicRepComparison",
+    "AutomorphicRepresentation", "AutomorphicRepresentationsGL", "AutomorphicTensorProduct",
+    "Challenge", "CharactersWithLocalConditions", "Collection", "CompletedLFunctionComparison",
+    "CompletedLFunctionResults", "FiniteCoverTheory", "FontaineMazurTheory", "ForMathlib",
+    "FormsAsCovers", "FormsOfAllRanks", "Functoriality", "GaussianFoundations", "GaussianModel",
+    "GaussianVarieties", "GeneralLinearForms", "GlobalDeRham", "Grand", "GrothendieckKatz",
+    "Hironaka", "LanglandsGroupTheory", "LanglandsGroupUniqueness", "LocalCorrespondence",
+    "LocalLanglandsTheory", "MainClauses", "Motives", "NearbyCycles", "PCurvature",
+    "PCurvatureTheory", "PadicHodge", "PadicHodgeTheory", "PadicSections", "PeriodRingTheory",
+    "Quarter", "RamanujanSelberg", "RankTwoForms", "Reciprocity", "ReciprocityAllWeights",
+    "Results", "SectionsAndComplements", "ShtukaTheory", "SiegelEffective", "SiegelZilberPink",
+    "SymmetricPowerDeduction", "SymplecticTransfer", "UniformisedCompactification",
+    "UnitarySimilitudeShimura", "Weights", "WeilDeligneDictionary", "WeilDeligneTheory",
+    "WittGaussValuation", "ZilberPink",
 })
+
+
+def discover_project_namespaces(
+    project_root: Path | None = None,
+    challenge_file: Path | None = None,
+) -> tuple[set[str], set[str]]:
+    """Dynamically discover project top-level namespaces and Challenge.lean declaration roots from source."""
+    project_ns: set[str] = set()
+    challenge_ns: set[str] = set()
+    ns_re = re.compile(r"^[ \t]*namespace\s+([^\s.]+)")
+
+    if project_root and project_root.exists():
+        for entry in project_root.iterdir():
+            name = entry.name
+            if name.startswith(".") or name in ("lake-packages", ".lake", "build"):
+                continue
+            if entry.is_dir() and (entry.name[0].isupper()):
+                project_ns.add(name)
+            elif entry.is_file() and name.endswith(".lean") and name[0].isupper():
+                project_ns.add(name[:-5])
+        ch = challenge_file or (project_root / "Challenge.lean")
+    else:
+        ch = challenge_file
+
+    if ch and ch.exists():
+        for line in ch.read_text(encoding="utf-8", errors="replace").splitlines():
+            m = ns_re.match(line)
+            if m:
+                top = m.group(1)
+                if top not in ("Mathlib", "Lean", "Std", "Init", "AlgebraicGeometry", "CategoryTheory"):
+                    project_ns.add(top)
+                    challenge_ns.add(top)
+
+    return project_ns, challenge_ns
 
 S2_DECL_META_SCHEMA = pa.schema([
     ("decl_id", pa.string()),
@@ -222,7 +267,11 @@ def get_memory_gb() -> tuple[float, float]:
     return 0.0, 0.0
 
 
-def classify_target_scope(decl_name: str, challenge_ids: set[str] | None = None) -> str:
+def classify_target_scope(
+    decl_name: str,
+    challenge_ids: set[str] | None = None,
+    project_namespaces: set[str] | None = None,
+) -> str:
     """Classify a declaration into 'challenge' | 'gln' | 'mathlib' | 'lean_core'."""
     if challenge_ids and decl_name in challenge_ids:
         return "challenge"
@@ -231,7 +280,8 @@ def classify_target_scope(decl_name: str, challenge_ids: set[str] | None = None)
         return "mathlib"
     if top in LEAN_CORE_ROOTS:
         return "lean_core"
-    if top in GLN_KNOWN_TOP_MODULES:
+    ns_set = project_namespaces if project_namespaces else GLN_KNOWN_TOP_MODULES
+    if top in ns_set:
         return "gln"
     return "mathlib"
 
@@ -550,11 +600,16 @@ def pass1_build_flat_dag(
                             )
                         elif "inductive" in obj:
                             ind = obj["inductive"]
+                            ctors_by_induct: dict[int, list[int]] = {}
+                            for ct in ind.get("ctors", []):
+                                ctors_by_induct.setdefault(int(ct["induct"]), []).append(int(ct["name"]))
                             for tp in ind.get("types", []):
                                 safety = "unsafe" if tp.get("isUnsafe") else "safe"
+                                tp_nid = int(tp["name"])
                                 _record_decl(
-                                    names.resolve(tp["name"]), "inductive", safety, "",
+                                    names.resolve(tp_nid), "inductive", safety, "",
                                     ["inductive_type"], [tp["type"]],
+                                    ctors_by_induct.get(tp_nid),
                                 )
                             for ct in ind.get("ctors", []):
                                 safety = "unsafe" if ct.get("isUnsafe") else "safe"
@@ -715,11 +770,12 @@ def _resolve_decl_chunk_worker(
         dag_dir_str, parquet_dir_str, part_idx,
         decl_ids, kinds, safeties, hints_list,
         root_roles_list, root_ies_list, extra_nids_list,
-        challenge_ids_list,
+        challenge_ids_list, project_ns_list,
     ) = args
     dag_dir = Path(dag_dir_str)
     parquet_dir = Path(parquet_dir_str)
     challenge_ids = set(challenge_ids_list)
+    project_ns = set(project_ns_list) if project_ns_list else None
 
     names = CompactNameTable.load(dag_dir)
 
@@ -768,7 +824,7 @@ def _resolve_decl_chunk_worker(
                 "safety": safety,
                 "hints": hints,
                 "signature_text": f"{kind} {did}",
-                "content_sha256": sha256_text(f"{kind}:{did}"),
+                "content_sha256": None,
                 "is_compiler_generated": is_comp,
                 "is_axiom": kind == "axiom",
                 "source_file": src_file,
@@ -796,7 +852,7 @@ def _resolve_decl_chunk_worker(
                     cname = names.resolve(cnid)
                     if not cname or cname == did:
                         continue
-                    scope = classify_target_scope(cname, challenge_ids)
+                    scope = classify_target_scope(cname, challenge_ids, project_ns)
                     edge_out.append({
                         "src_decl_id": did,
                         "dst_decl_id": cname,
@@ -850,6 +906,8 @@ def pass2_resolve_mmap_dag(
     db_path: Path = DEFAULT_DB_PATH,
     workers: int = 4,
     batch_size: int = 50_000,
+    project_root: Path | None = None,
+    challenge_file: Path | None = None,
 ) -> dict[str, Any]:
     """Pass 2: Resolve exact type/value/ctor/rec constant dependencies from flat mmap ie arrays."""
     t0 = time.perf_counter()
@@ -860,6 +918,9 @@ def pass2_resolve_mmap_dag(
     for d in (decl_dir, edge_dir):
         for old in d.glob("*.parquet"):
             old.unlink()
+
+    discovered_ns, _ = discover_project_namespaces(project_root=project_root, challenge_file=challenge_file)
+    project_ns_list = sorted(discovered_ns | set(GLN_KNOWN_TOP_MODULES)) if discovered_ns else []
 
     # Load known Challenge.lean declaration IDs for accurate target_scope='challenge' tagging
     challenge_ids: list[str] = []
@@ -892,7 +953,7 @@ def pass2_resolve_mmap_dag(
             str(dag_dir), str(parquet_dir), part_idx,
             col_d[start:end], col_k[start:end], col_s[start:end], col_h[start:end],
             col_rr[start:end], col_ri[start:end], col_ex[start:end],
-            challenge_ids,
+            challenge_ids, project_ns_list,
         ))
         part_idx += 1
 
@@ -986,7 +1047,7 @@ def load_stage2_parquet_into_duckdb(
                 FALSE AS is_challenge_def,
                 FALSE AS is_headline_result,
                 s.is_compiler_generated,
-                CASE WHEN s.is_axiom THEN [s.decl_id] ELSE []::VARCHAR[] END AS axiom_set,
+                CASE WHEN s.is_axiom THEN [s.decl_id] ELSE NULL END AS axiom_set,
                 0.0 AS vacuity_risk_score,
                 s.source_file,
                 0 AS line_start,
@@ -1003,7 +1064,7 @@ def load_stage2_parquet_into_duckdb(
                 kind = excluded.kind,
                 safety = excluded.safety,
                 hints = excluded.hints,
-                axiom_set = CASE WHEN excluded.kind = 'axiom' THEN [excluded.decl_id] ELSE []::VARCHAR[] END,
+                axiom_set = CASE WHEN excluded.kind = 'axiom' THEN [excluded.decl_id] ELSE NULL END,
                 source_file = CASE
                     WHEN declarations.is_challenge_def OR declarations.source_file = 'Challenge.lean'
                     THEN declarations.source_file
@@ -1223,6 +1284,8 @@ def main() -> int:
     parser.add_argument("--max-ram-gb", type=float, default=32.0)
     parser.add_argument("--max-uncompressed-mb", type=int, default=0)
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--project-root", type=Path, default=None, help="Lean project root to discover project namespaces dynamically.")
+    parser.add_argument("--challenge-file", type=Path, default=None, help="Optional Challenge.lean file to include in namespace discovery.")
     parser.add_argument("--skip-pass1", action="store_true")
     parser.add_argument("--skip-duckdb", action="store_true")
     args = parser.parse_args()
@@ -1241,6 +1304,8 @@ def main() -> int:
         parquet_dir=args.parquet_dir,
         db_path=args.db_path,
         workers=args.workers,
+        project_root=args.project_root,
+        challenge_file=args.challenge_file,
     )
 
     duck_report = None
