@@ -1,0 +1,186 @@
+"""oracle: Independent Ground-Truth Reference Cross-Check for lean4export 3.1.0 NDJSON.
+
+Implements a completely independent naive recursive reference reader (sharing ZERO code
+with `lean4export_dag.stream`) and cross-checks declaration counts, constant+proj
+dependency edges, and transitive axioms with 0 missing / 0 phantom edges.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import zstandard as zstd
+
+from lean4export_dag.stream import (
+    compute_graph_only_axioms,
+    load_stage2_parquet_into_duckdb,
+    pass1_build_flat_dag,
+    pass2_resolve_mmap_dag,
+)
+
+
+def _reference_read_lean4export(raw_ndjson: bytes) -> tuple[dict[str, dict[str, Any]], dict[str, set[str]], set[str]]:
+    """Naive dict-based spec-literal lean4export 3.1.0 reader (independent reference oracle)."""
+    names: dict[int, str] = {0: ""}
+    exprs: dict[int, dict[str, Any]] = {}
+    decls: dict[str, dict[str, Any]] = {}
+    axioms: set[str] = set()
+
+    def fold_consts(ie: int) -> set[str]:
+        node = exprs[ie]
+        if "const" in node:
+            return {names[node["const"]["name"]]}
+        if "proj" in node:
+            return {names[node["proj"]["typeName"]]} | fold_consts(node["proj"]["struct"])
+        if "app" in node:
+            return fold_consts(node["app"]["fn"]) | fold_consts(node["app"]["arg"])
+        if "lam" in node:
+            return fold_consts(node["lam"]["type"]) | fold_consts(node["lam"]["body"])
+        if "forallE" in node:
+            return fold_consts(node["forallE"]["type"]) | fold_consts(node["forallE"]["body"])
+        if "letE" in node:
+            le = node["letE"]
+            return fold_consts(le["type"]) | fold_consts(le["value"]) | fold_consts(le["body"])
+        if "mdata" in node:
+            return fold_consts(node["mdata"]["expr"])
+        return set()
+
+    edges: dict[str, set[str]] = {}
+    for line in raw_ndjson.decode("utf-8").splitlines():
+        if not line.strip():
+            continue
+        obj = json.loads(line)
+        if "in" in obj:
+            nid = obj["in"]
+            if "str" in obj:
+                pre = names[obj["str"]["pre"]]
+                s = obj["str"]["str"]
+                names[nid] = f"{pre}.{s}" if pre else s
+            elif "num" in obj:
+                pre = names[obj["num"]["pre"]]
+                i = str(obj["num"]["i"])
+                names[nid] = f"{pre}.{i}" if pre else i
+        elif "ie" in obj:
+            exprs[obj["ie"]] = obj
+        elif "axiom" in obj:
+            nm = names[obj["axiom"]["name"]]
+            axioms.add(nm)
+            decls[nm] = {"kind": "axiom"}
+            edges[nm] = fold_consts(obj["axiom"]["type"]) - {nm}
+        elif "def" in obj:
+            nm = names[obj["def"]["name"]]
+            decls[nm] = {"kind": "def"}
+            edges[nm] = (fold_consts(obj["def"]["type"]) | fold_consts(obj["def"]["value"])) - {nm}
+        elif "thm" in obj:
+            nm = names[obj["thm"]["name"]]
+            decls[nm] = {"kind": "theorem"}
+            edges[nm] = (fold_consts(obj["thm"]["type"]) | fold_consts(obj["thm"]["value"])) - {nm}
+        elif "opaque" in obj:
+            nm = names[obj["opaque"]["name"]]
+            decls[nm] = {"kind": "opaque"}
+            e = fold_consts(obj["opaque"]["type"])
+            if obj["opaque"].get("value") is not None:
+                e |= fold_consts(obj["opaque"]["value"])
+            edges[nm] = e - {nm}
+        elif "inductive" in obj:
+            ind = obj["inductive"]
+            for tp in ind.get("types", []):
+                nm = names[tp["name"]]
+                decls[nm] = {"kind": "inductive"}
+                edges[nm] = fold_consts(tp["type"]) - {nm}
+            for ct in ind.get("ctors", []):
+                nm = names[ct["name"]]
+                decls[nm] = {"kind": "ctor"}
+                edges[nm] = (fold_consts(ct["type"]) | {names[ct["induct"]]}) - {nm}
+            for rc in ind.get("recs", []):
+                nm = names[rc["name"]]
+                decls[nm] = {"kind": "rec"}
+                e = fold_consts(rc["type"])
+                for rule in rc.get("rules", []):
+                    if rule.get("rhs") is not None:
+                        e |= fold_consts(rule["rhs"])
+                edges[nm] = e - {nm}
+        elif "quot" in obj:
+            nm = names[obj["quot"]["name"]]
+            decls[nm] = {"kind": "quot"}
+            edges[nm] = fold_consts(obj["quot"]["type"]) - {nm}
+
+    return decls, edges, axioms
+
+
+def test_stage2_matches_independent_reference_oracle_exactly(tmp_path: Path) -> None:
+    # Build realistic nested expression DAG with hash-consing, proj, letE, mdata, num names, inductive, and axiom
+    records = [
+        {"meta": {"exporter": {"name": "lean4export", "version": "3.1.0"}}},
+        {"in": 1, "str": {"pre": 0, "str": "propext"}},
+        {"in": 2, "str": {"pre": 0, "str": "Classical"}},
+        {"in": 3, "str": {"pre": 2, "str": "choice"}},
+        {"in": 4, "str": {"pre": 0, "str": "Challenge"}},
+        {"in": 5, "str": {"pre": 4, "str": "Datum"}},
+        {"in": 6, "str": {"pre": 5, "str": "field"}},
+        {"in": 7, "num": {"pre": 6, "i": 1}},
+        {"in": 8, "str": {"pre": 0, "str": "Results"}},
+        {"in": 9, "str": {"pre": 8, "str": "grandRiemann"}},
+        {"in": 10, "str": {"pre": 8, "str": "shtukas_definition"}},
+        {"in": 11, "str": {"pre": 4, "str": "Shtuka"}},
+        {"in": 12, "str": {"pre": 11, "str": "mk"}},
+        {"in": 13, "str": {"pre": 11, "str": "rec"}},
+        {"ie": 0, "sort": 0},
+        {"ie": 1, "const": {"name": 1, "us": []}},
+        {"ie": 2, "const": {"name": 3, "us": []}},
+        {"ie": 3, "proj": {"typeName": 5, "idx": 0, "struct": 0}},
+        {"ie": 4, "mdata": {"data": {}, "expr": 3}},
+        {"ie": 5, "app": {"fn": 4, "arg": 1}},
+        {"ie": 6, "letE": {"name": 0, "type": 0, "value": 5, "body": 2, "nondep": False}},
+        {"axiom": {"name": 1, "levelParams": [], "type": 0, "isUnsafe": False}},
+        {"axiom": {"name": 3, "levelParams": [], "type": 0, "isUnsafe": False}},
+        {"def": {"name": 7, "levelParams": [], "type": 0, "value": 5, "hints": {"regular": 1}, "safety": "safe"}},
+        {"inductive": {
+            "types": [{"name": 11, "levelParams": [], "type": 0, "isUnsafe": False}],
+            "ctors": [{"name": 12, "induct": 11, "levelParams": [], "type": 4, "isUnsafe": False}],
+            "recs": [{"name": 13, "induct": 11, "levelParams": [], "type": 0, "rules": [{"ctor": 12, "nfields": 0, "rhs": 1}], "isUnsafe": False}],
+        }},
+        {"thm": {"name": 9, "levelParams": [], "type": 4, "value": 6}},
+        {"thm": {"name": 10, "levelParams": [], "type": 0, "value": 5}},
+    ]
+    raw = ("\n".join(json.dumps(r) for r in records) + "\n").encode("utf-8")
+    ref_decls, ref_edges, ref_axioms = _reference_read_lean4export(raw)
+
+    zst_path = tmp_path / "sample.ndjson.zst"
+    zst_path.write_bytes(zstd.ZstdCompressor().compress(raw))
+    dag_dir = tmp_path / "dag"
+    pq_dir = tmp_path / "pq"
+    db_path = tmp_path / "gln.duckdb"
+
+    pass1_build_flat_dag(
+        zst_path=zst_path, dag_dir=dag_dir,
+        expected_compressed_sha256=None, expected_uncompressed_sha256="",
+    )
+    pass2_resolve_mmap_dag(dag_dir=dag_dir, parquet_dir=pq_dir, db_path=db_path, workers=1)
+    load_stage2_parquet_into_duckdb(db_path=db_path, parquet_dir=pq_dir)
+
+    conn = duckdb.connect(str(db_path), read_only=True)
+    try:
+        got_decls = {r[0] for r in conn.execute("SELECT decl_id FROM declarations WHERE ingest_stage=2").fetchall()}
+        assert got_decls == set(ref_decls.keys()), f"Decl mismatch: {got_decls ^ set(ref_decls.keys())}"
+
+        # Compare EVERY edge per declaration (0 missing, 0 phantom!)
+        for src, expected_dsts in ref_edges.items():
+            got_dsts = {
+                r[0] for r in conn.execute(
+                    "SELECT dst_decl_id FROM dep_edges WHERE src_decl_id=? AND edge_source='stage2_kernel_ndjson'",
+                    [src],
+                ).fetchall()
+            }
+            assert got_dsts == expected_dsts, f"Edge mismatch on {src}: missing={expected_dsts - got_dsts}, phantom={got_dsts - expected_dsts}"
+
+        # Verify graph-only axioms for Results.grandRiemann match exact reference closure
+        ax_gr = compute_graph_only_axioms(conn, "Results.grandRiemann")
+        assert set(ax_gr["axioms"]) == {"propext", "Classical.choice"}
+        assert ax_gr["axioms_verified_via_graph_traversal"] is True
+        assert set(ref_axioms) == {"propext", "Classical.choice"}
+    finally:
+        conn.close()

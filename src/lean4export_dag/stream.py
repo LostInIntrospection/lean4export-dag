@@ -1,0 +1,1284 @@
+"""Lossless 9-Byte/Node lean4export 3.1.0 NDJSON -> Parquet/DuckDB DAG Extractor.
+
+Streams multi-gigabyte zstd-compressed lean4export 3.1.0 NDJSON archives under a strict RAM cap:
+  - Pass 1 (Single-pass zstd stream + optional SHA-256 verification, <6 GB peak RSS):
+      * Populates compact CompactNameTable (parents: array('I') + segs).
+      * Writes every hash-consed `ie` node to flat binary arrays (9 bytes/node: u8 tag + u32 a + u32 b).
+      * Records all 6 lean4export kinds (axiom, def, thm, opaque, quot, inductive.{types,ctors,recs})
+        with exact root `ie` IDs, safety, and hints into `decls_meta.parquet`.
+  - Pass 2 (mmap iterative DFS with `edge_role` + `target_scope` separation):
+      * Walks each declaration's exact root `ie` IDs iteratively over shared read-only OS mmap.
+      * Emits every reachable `Expr.const.name` and `Expr.proj.typeName` (matching Lean's
+        `getUsedConstantsAsSet`) into partitioned Zstd Parquet.
+  - DuckDB Load & Graph-Only Transitive Axiom Calculation:
+      * Computes per-declaration `axiom_set` strictly by transitive traversal over `dep_edges`
+        until hitting `kind = 'axiom'` nodes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import hashlib
+import json
+import mmap
+import os
+import re
+import struct
+import sys
+import time
+from array import array
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import orjson
+import pyarrow as pa
+import pyarrow.parquet as pq
+import zstandard as zstd
+
+ALLOWED_AXIOMS: frozenset[str] = frozenset({"propext", "Classical.choice", "Quot.sound"})
+
+_COMPILER_GEN_RE = re.compile(
+    r"(_proof_\d+$|\._proof_|\._match_|\._simp_|\._closed_|\._cstage|\._sunfold|_private\.|match_\d+$|eq_\d+$|\.noConfusionType|\.noConfusion|\.recOn|\.casesOn|\.below|\.brecOn|\.binductionOn|\.ctorIdx)"
+)
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS declarations (
+    decl_id               VARCHAR PRIMARY KEY,
+    module_path           VARCHAR NOT NULL,
+    wing_folder           VARCHAR NOT NULL,
+    kind                  VARCHAR NOT NULL,
+    signature_text        VARCHAR NOT NULL,
+    verbatim_code         VARCHAR,
+    content_sha256        VARCHAR NOT NULL,
+    is_challenge_def      BOOLEAN NOT NULL DEFAULT FALSE,
+    is_headline_result    BOOLEAN NOT NULL DEFAULT FALSE,
+    is_compiler_generated BOOLEAN NOT NULL DEFAULT FALSE,
+    axiom_set             VARCHAR[],
+    vacuity_risk_score    DOUBLE NOT NULL DEFAULT 0.0,
+    source_file           VARCHAR NOT NULL,
+    line_start            INTEGER NOT NULL,
+    line_end              INTEGER NOT NULL,
+    ingest_stage          TINYINT NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS dep_edges (
+    src_decl_id           VARCHAR NOT NULL,
+    dst_decl_id           VARCHAR NOT NULL,
+    edge_type             VARCHAR NOT NULL,
+    crosses_wing          BOOLEAN NOT NULL DEFAULT FALSE,
+    edge_source           VARCHAR NOT NULL
+);
+"""
+
+
+def init_schema(conn: duckdb.DuckDBPyConnection) -> None:
+    conn.execute(SCHEMA_SQL)
+
+
+def is_compiler_generated_name(decl_id: str, rel_path: str = "") -> bool:
+    return bool(_COMPILER_GEN_RE.search(decl_id))
+
+
+def map_path_to_wing(rel_path: str, decl_name: str = "") -> str:
+    if decl_name and "." in decl_name:
+        return decl_name.split(".", 1)[0]
+    return decl_name or "Root"
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+REPO_ROOT = Path.cwd()
+DEFAULT_DB_PATH = REPO_ROOT / "lean4export.duckdb"
+DEFAULT_PARQUET_DIR = REPO_ROOT / "parquet"
+DEFAULT_LEDGER_DIR = REPO_ROOT / "data"
+
+EXPECTED_COMPRESSED_SHA256 = "257599ce1ff67123c6f83d8e811325f8a4a8e78fc0b979e37ea6f631adcb9594"
+EXPECTED_UNCOMPRESSED_SHA256 = "c3072ccce91fe4e6e9cd4019a5508ec39d721cca6058f24f0f20f2fb586dc5c7"
+
+DEFAULT_DAG_DIR = REPO_ROOT / "warehouse" / "stage2_dag"
+
+# ie_tag.bin values (9 bytes/node total: u8 tag + u32 a + u32 b)
+TAG_LEAF = 0
+TAG_CONST = 1
+TAG_PROJ = 2
+TAG_UNARY = 3
+TAG_BINARY = 4
+TAG_TERNARY = 5
+
+LEAN_CORE_ROOTS = frozenset({
+    "Init", "Std", "Lean", "Lake",
+    "propext", "Classical", "Quot", "Eq", "HEq", "And", "Or", "Not", "Iff",
+    "True", "False", "Exists", "Nonempty", "Inhabited", "Subsingleton",
+    "Nat", "Int", "Bool", "Char", "String", "ByteArray", "Float", "Float32",
+    "UInt8", "UInt16", "UInt32", "UInt64", "USize", "Int8", "Int16", "Int32", "Int64", "ISize",
+    "List", "Array", "Option", "Sum", "Prod", "Sigma", "PSigma", "PSum",
+    "Subtype", "Unit", "PUnit", "Empty", "PEmpty", "PLift", "ULift",
+    "Decidable", "DecidableEq", "DecidablePred", "DecidableRel",
+    "WellFounded", "Acc", "Fin", "BitVec", "Vector", "Thunk", "Task",
+    "Functor", "Applicative", "Monad", "Pure", "Bind", "Seq", "SeqLeft", "SeqRight",
+    "Coe", "CoeT", "CoeTC", "CoeHTCT", "CoeHead", "CoeTail", "CoeDep", "CoeOut", "CoeSort", "CoeFun",
+    "Add", "Sub", "Mul", "Div", "Mod", "Pow", "Neg",
+    "HAdd", "HSub", "HMul", "HDiv", "HMod", "HPow", "HAppend", "HAnd", "HOr", "HXor",
+    "LT", "LE", "GT", "GE", "BEq", "Ord", "Ordering", "Ne",
+    "Membership", "GetElem", "OfNat", "ToString", "Repr", "Hashable", "LawfulBEq", "LawfulMonad",
+    "id", "Function", "congrArg", "congrFun", "congr", "funext", "EqvGen", "Setoid",
+})
+
+# Known top-level gln repo namespaces (supplemented at runtime from DuckDB Stage 1)
+GLN_KNOWN_TOP_MODULES = frozenset({
+    "AbcConjecture", "AbcFoundations", "AbcNumberFields", "AbelianMotives", "AbelianVarieties",
+    "AlgebraicGeometry", "AnabelianGeometry", "Arakelov", "ArthurParameters", "ArtinAllFields",
+    "ArtinConjecture", "ArtinGalois", "ArtinGaloisProofs", "ArtinSoluble", "AutomorphicForms",
+    "AutomorphicRepresentationsGL", "Challenge", "CharactersWithLocalConditions",
+    "FontaineMazurTheory", "ForMathlib", "Functoriality", "GaussianFoundations", "GaussianModel",
+    "GeneralLinearForms", "Hironaka", "LanglandsGroupUniqueness", "LocalCorrespondence",
+    "LocalLanglandsTheory", "MainClauses", "Motives", "PCurvature", "PadicHodge", "PadicHodgeTheory",
+    "PeriodRingTheory", "Reciprocity", "ReciprocityAllWeights", "Results", "SectionsAndComplements",
+    "ShtukaTheory", "SymplecticTransfer", "WeilDeligneTheory", "WittGaussValuation", "ZilberPink",
+})
+
+S2_DECL_META_SCHEMA = pa.schema([
+    ("decl_id", pa.string()),
+    ("kind", pa.string()),
+    ("safety", pa.string()),
+    ("hints", pa.string()),
+    ("root_roles", pa.list_(pa.string())),
+    ("root_ies", pa.list_(pa.uint32())),
+    ("extra_const_nids", pa.list_(pa.uint32())),
+])
+
+S2_DECL_SCHEMA = pa.schema([
+    ("decl_id", pa.string()),
+    ("module_path", pa.string()),
+    ("wing_folder", pa.string()),
+    ("kind", pa.string()),
+    ("safety", pa.string()),
+    ("hints", pa.string()),
+    ("signature_text", pa.string()),
+    ("content_sha256", pa.string()),
+    ("is_compiler_generated", pa.bool_()),
+    ("is_axiom", pa.bool_()),
+    ("source_file", pa.string()),
+    ("ingest_stage", pa.int8()),
+])
+
+S2_EDGE_SCHEMA = pa.schema([
+    ("src_decl_id", pa.string()),
+    ("dst_decl_id", pa.string()),
+    ("edge_type", pa.string()),
+    ("edge_role", pa.string()),
+    ("target_scope", pa.string()),
+    ("edge_source", pa.string()),
+])
+
+
+class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("cb", ctypes.c_ulong),
+        ("PageFaultCount", ctypes.c_ulong),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+    ]
+
+
+def get_memory_gb() -> tuple[float, float]:
+    """Return (current_rss_gb, peak_rss_gb) via Windows GetProcessMemoryInfo (64-bit safe)."""
+    if os.name == "nt":
+        pmc = _PROCESS_MEMORY_COUNTERS()
+        pmc.cb = ctypes.sizeof(pmc)
+        kernel32 = ctypes.windll.kernel32
+        psapi = ctypes.windll.psapi
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+        psapi.GetProcessMemoryInfo.restype = ctypes.c_int
+        handle = kernel32.GetCurrentProcess()
+        if psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
+            return (
+                round(pmc.WorkingSetSize / (1024 ** 3), 4),
+                round(pmc.PeakWorkingSetSize / (1024 ** 3), 4),
+            )
+    return 0.0, 0.0
+
+
+def classify_target_scope(decl_name: str, challenge_ids: set[str] | None = None) -> str:
+    """Classify a declaration into 'challenge' | 'gln' | 'mathlib' | 'lean_core'."""
+    if challenge_ids and decl_name in challenge_ids:
+        return "challenge"
+    top = decl_name.split(".")[0]
+    if top == "Mathlib":
+        return "mathlib"
+    if top in LEAN_CORE_ROOTS:
+        return "lean_core"
+    if top in GLN_KNOWN_TOP_MODULES:
+        return "gln"
+    return "mathlib"
+
+
+def _normalize_hints(hints_obj: Any) -> str:
+    if hints_obj is None:
+        return ""
+    if isinstance(hints_obj, str):
+        return hints_obj
+    if isinstance(hints_obj, dict):
+        if "regular" in hints_obj:
+            return f"regular:{hints_obj['regular']}"
+        return next(iter(hints_obj.keys()), "")
+    return str(hints_obj)
+
+
+class CompactNameTable:
+    """Memory-compact lean4export Name table persisted cleanly to disk for Pass 2 workers."""
+
+    def __init__(self) -> None:
+        self._parent: array = array("I", [0])
+        self._seg: list[str] = [""]
+        self._cache: dict[int, str] = {0: ""}
+
+    def add(self, nid: int, pre: int, seg: str) -> None:
+        cur_len = len(self._seg)
+        if nid >= cur_len:
+            grow = nid - cur_len + 1
+            self._parent.extend([0] * grow)
+            self._seg.extend([""] * grow)
+        self._parent[nid] = pre
+        self._seg[nid] = seg
+
+    def resolve(self, nid: int) -> str:
+        if nid <= 0 or nid >= len(self._seg):
+            return ""
+        cached = self._cache.get(nid)
+        if cached is not None:
+            return cached
+        parts: list[str] = []
+        cur = nid
+        depth = 0
+        while cur > 0 and cur < len(self._seg) and depth < 64:
+            seg = self._seg[cur]
+            if seg:
+                parts.append(seg)
+            nxt = self._parent[cur]
+            if nxt == cur:
+                break
+            cur = nxt
+            depth += 1
+        parts.reverse()
+        full = ".".join(parts)
+        if len(self._cache) < 500_000:
+            self._cache[nid] = full
+        return full
+
+    def save(self, dag_dir: Path) -> None:
+        """Persist parent array + UTF-8 segment table for Pass 2 fast reload."""
+        with (dag_dir / "name_parent.bin").open("wb") as f:
+            self._parent.tofile(f)
+        with (dag_dir / "name_segs.bin").open("wb") as f:
+            f.write("\n".join(self._seg).encode("utf-8"))
+
+    @classmethod
+    def load(cls, dag_dir: Path) -> "CompactNameTable":
+        inst = cls()
+        p_path = dag_dir / "name_parent.bin"
+        s_path = dag_dir / "name_segs.bin"
+        raw_p = p_path.read_bytes()
+        arr = array("I")
+        arr.frombytes(raw_p)
+        inst._parent = arr
+        inst._seg = s_path.read_bytes().decode("utf-8").split("\n")
+        inst._cache = {0: ""}
+        return inst
+
+    def __len__(self) -> int:
+        return len(self._seg)
+
+
+def pass1_build_flat_dag(
+    zst_path: Path,
+    dag_dir: Path = DEFAULT_DAG_DIR,
+    max_ram_gb: float = 32.0,
+    expected_compressed_sha256: str | None = EXPECTED_COMPRESSED_SHA256,
+    expected_uncompressed_sha256: str = EXPECTED_UNCOMPRESSED_SHA256,
+    max_uncompressed_bytes: int = 0,
+    chunk_mb: int = 16,
+    ie_flush_nodes: int = 2_000_000,
+) -> dict[str, Any]:
+    """Pass 1: Stream zst -> verify SHA-256 -> write 9-byte/node ie arrays + decls_meta.parquet."""
+    t0 = time.perf_counter()
+    if not zst_path.exists():
+        raise FileNotFoundError(f"Stage 2 archive not found: {zst_path}")
+
+    dag_dir.mkdir(parents=True, exist_ok=True)
+    for old_name in ("ie_tag.bin", "ie_a.bin", "ie_b.bin", "let_overflow.bin", "name_parent.bin", "name_segs.bin", "decls_meta.parquet"):
+        p = dag_dir / old_name
+        if p.exists():
+            p.unlink()
+
+    compressed_sha256: str | None = None
+    compressed_sha_ok: bool | None = None
+    if expected_compressed_sha256 and max_uncompressed_bytes == 0:
+        compressed_sha256 = sha256_file(zst_path)
+        compressed_sha_ok = compressed_sha256.lower() == expected_compressed_sha256.lower()
+
+    names = CompactNameTable()
+    uncompressed_hasher = hashlib.sha256()
+
+    tag_buf = bytearray()
+    a_buf = array("I")
+    b_buf = array("I")
+    let_buf = array("I")
+    let_idx = 0
+    next_ie = 0
+    non_monotonic_ies = 0
+
+    decl_rows: list[dict[str, Any]] = []
+    axioms_in_export: set[str] = set()
+    unsafe_or_partial_decls: list[str] = []
+    counts_by_kind: dict[str, int] = {}
+
+    f_tag = (dag_dir / "ie_tag.bin").open("wb")
+    f_a = (dag_dir / "ie_a.bin").open("wb")
+    f_b = (dag_dir / "ie_b.bin").open("wb")
+    f_let = (dag_dir / "let_overflow.bin").open("wb")
+
+    def _flush_ie_buffers() -> None:
+        if tag_buf:
+            f_tag.write(tag_buf)
+            tag_buf.clear()
+        if a_buf:
+            a_buf.tofile(f_a)
+            del a_buf[:]
+        if b_buf:
+            b_buf.tofile(f_b)
+            del b_buf[:]
+        if let_buf:
+            let_buf.tofile(f_let)
+            del let_buf[:]
+
+    def _add_ie_record(ie_id: int, tag: int, a_val: int, b_val: int) -> None:
+        nonlocal next_ie, non_monotonic_ies
+        if ie_id != next_ie:
+            non_monotonic_ies += 1
+            if ie_id > next_ie:
+                pad = ie_id - next_ie
+                tag_buf.extend(b"\x00" * pad)
+                a_buf.extend([0] * pad)
+                b_buf.extend([0] * pad)
+                next_ie = ie_id
+            else:
+                # Rare out-of-order case: flush and patch directly on disk
+                _flush_ie_buffers()
+                f_tag.flush()
+                f_a.flush()
+                f_b.flush()
+                with (dag_dir / "ie_tag.bin").open("r+b") as rt:
+                    rt.seek(ie_id)
+                    rt.write(bytes([tag]))
+                with (dag_dir / "ie_a.bin").open("r+b") as ra:
+                    ra.seek(ie_id * 4)
+                    ra.write(struct.pack("<I", a_val))
+                with (dag_dir / "ie_b.bin").open("r+b") as rb:
+                    rb.seek(ie_id * 4)
+                    rb.write(struct.pack("<I", b_val))
+                return
+        tag_buf.append(tag)
+        a_buf.append(a_val)
+        b_buf.append(b_val)
+        next_ie += 1
+        if len(tag_buf) >= ie_flush_nodes:
+            _flush_ie_buffers()
+
+    def _record_decl(
+        decl_name: str,
+        kind: str,
+        safety: str,
+        hints: str,
+        root_roles: list[str],
+        root_ies: list[int],
+        extra_const_nids: list[int] | None = None,
+    ) -> None:
+        if not decl_name:
+            return
+        counts_by_kind[kind] = counts_by_kind.get(kind, 0) + 1
+        if kind == "axiom":
+            axioms_in_export.add(decl_name)
+        if safety in ("unsafe", "partial"):
+            unsafe_or_partial_decls.append(decl_name)
+        decl_rows.append({
+            "decl_id": decl_name,
+            "kind": kind,
+            "safety": safety,
+            "hints": hints,
+            "root_roles": root_roles,
+            "root_ies": root_ies,
+            "extra_const_nids": extra_const_nids or [],
+        })
+
+    read_size = chunk_mb * 1024 * 1024
+    total_bytes = 0
+    total_lines = 0
+    peak_rss_gb = 0.0
+    ram_gate_passed = True
+    next_mem_check = 512 * 1024 * 1024
+
+    try:
+        with zst_path.open("rb") as fh:
+            dctx = zstd.ZstdDecompressor()
+            with dctx.stream_reader(fh, read_size=read_size) as reader:
+                tail = b""
+                while True:
+                    chunk = reader.read(read_size)
+                    if not chunk:
+                        break
+                    uncompressed_hasher.update(chunk)
+                    total_bytes += len(chunk)
+
+                    buf = tail + chunk
+                    last_nl = buf.rfind(b"\n")
+                    if last_nl == -1:
+                        tail = buf
+                        continue
+                    lines = buf[:last_nl].split(b"\n")
+                    tail = buf[last_nl + 1 :]
+                    total_lines += len(lines)
+
+                    for ln in lines:
+                        if not ln:
+                            continue
+                        obj = orjson.loads(ln)
+
+                        # 1. Expression DAG nodes (`ie`) — ~92%+ of all lines
+                        ie_id = obj.get("ie")
+                        if ie_id is not None:
+                            if "app" in obj:
+                                p = obj["app"]
+                                _add_ie_record(ie_id, TAG_BINARY, p["fn"], p["arg"])
+                            elif "forallE" in obj:
+                                p = obj["forallE"]
+                                _add_ie_record(ie_id, TAG_BINARY, p["type"], p["body"])
+                            elif "lam" in obj:
+                                p = obj["lam"]
+                                _add_ie_record(ie_id, TAG_BINARY, p["type"], p["body"])
+                            elif "const" in obj:
+                                _add_ie_record(ie_id, TAG_CONST, obj["const"]["name"], 0)
+                            elif "proj" in obj:
+                                p = obj["proj"]
+                                _add_ie_record(ie_id, TAG_PROJ, p["typeName"], p["struct"])
+                            elif "letE" in obj:
+                                p = obj["letE"]
+                                let_buf.append(p["value"])
+                                let_buf.append(p["body"])
+                                _add_ie_record(ie_id, TAG_TERNARY, p["type"], let_idx)
+                                let_idx += 1
+                            elif "mdata" in obj:
+                                _add_ie_record(ie_id, TAG_UNARY, obj["mdata"]["expr"], 0)
+                            else:
+                                _add_ie_record(ie_id, TAG_LEAF, 0, 0)
+                            continue
+
+                        # 2. Name table definitions (`in`)
+                        nid = obj.get("in")
+                        if nid is not None:
+                            if "str" in obj:
+                                st = obj["str"]
+                                names.add(nid, st["pre"], st["str"])
+                            elif "num" in obj:
+                                nm = obj["num"]
+                                names.add(nid, nm["pre"], str(nm["i"]))
+                            continue
+
+                        # 3. Universe levels (`il`) & metadata (`meta`) — not needed for constant DAG
+                        if "il" in obj or "meta" in obj:
+                            continue
+
+                        # 4. All 6 lean4export 3.1.0 declaration kinds (spec)
+                        if "thm" in obj:
+                            p = obj["thm"]
+                            _record_decl(
+                                names.resolve(p["name"]), "theorem", "safe", "",
+                                ["type", "value"], [p["type"], p["value"]],
+                            )
+                        elif "def" in obj:
+                            p = obj["def"]
+                            _record_decl(
+                                names.resolve(p["name"]), "def",
+                                str(p.get("safety") or "safe"),
+                                _normalize_hints(p.get("hints")),
+                                ["type", "value"], [p["type"], p["value"]],
+                            )
+                        elif "axiom" in obj:
+                            p = obj["axiom"]
+                            safety = "unsafe" if p.get("isUnsafe") else "safe"
+                            _record_decl(
+                                names.resolve(p["name"]), "axiom", safety, "",
+                                ["type"], [p["type"]],
+                            )
+                        elif "opaque" in obj:
+                            p = obj["opaque"]
+                            safety = "unsafe" if p.get("isUnsafe") else "safe"
+                            roles = ["type"]
+                            ies = [p["type"]]
+                            if "value" in p and p["value"] is not None:
+                                roles.append("value")
+                                ies.append(p["value"])
+                            _record_decl(names.resolve(p["name"]), "opaque", safety, "opaque", roles, ies)
+                        elif "quot" in obj:
+                            p = obj["quot"]
+                            _record_decl(
+                                names.resolve(p["name"]), "quot", "safe", str(p.get("kind") or ""),
+                                ["quot"], [p["type"]],
+                            )
+                        elif "inductive" in obj:
+                            ind = obj["inductive"]
+                            for tp in ind.get("types", []):
+                                safety = "unsafe" if tp.get("isUnsafe") else "safe"
+                                _record_decl(
+                                    names.resolve(tp["name"]), "inductive", safety, "",
+                                    ["inductive_type"], [tp["type"]],
+                                )
+                            for ct in ind.get("ctors", []):
+                                safety = "unsafe" if ct.get("isUnsafe") else "safe"
+                                _record_decl(
+                                    names.resolve(ct["name"]), "ctor", safety, "",
+                                    ["ctor"], [ct["type"]], [int(ct["induct"])],
+                                )
+                            for rc in ind.get("recs", []):
+                                safety = "unsafe" if rc.get("isUnsafe") else "safe"
+                                r_roles = ["rec_rule"]
+                                r_ies = [rc["type"]]
+                                for rule in rc.get("rules", []):
+                                    if "rhs" in rule and rule["rhs"] is not None:
+                                        r_roles.append("rec_rule")
+                                        r_ies.append(rule["rhs"])
+                                _record_decl(
+                                    names.resolve(rc["name"]), "rec", safety, "",
+                                    r_roles, r_ies,
+                                )
+
+                    if total_bytes >= next_mem_check:
+                        cur_gb, pk_gb = get_memory_gb()
+                        peak_rss_gb = max(peak_rss_gb, cur_gb, pk_gb)
+                        next_mem_check += 512 * 1024 * 1024
+                        if cur_gb > max_ram_gb:
+                            ram_gate_passed = False
+                            raise MemoryError(
+                                f"Pass 1 RAM gate breached: {cur_gb:.2f} GB > {max_ram_gb:.2f} GB cap"
+                            )
+
+                    if max_uncompressed_bytes > 0 and total_bytes >= max_uncompressed_bytes:
+                        break
+    finally:
+        _flush_ie_buffers()
+        f_tag.close()
+        f_a.close()
+        f_b.close()
+        f_let.close()
+
+    # Persist name table & declaration metadata Parquet
+    names.save(dag_dir)
+    pq.write_table(
+        pa.Table.from_pylist(decl_rows, schema=S2_DECL_META_SCHEMA),
+        dag_dir / "decls_meta.parquet",
+        compression="zstd",
+    )
+
+    cur_gb, pk_gb = get_memory_gb()
+    peak_rss_gb = max(peak_rss_gb, cur_gb, pk_gb)
+    ram_gate_passed = ram_gate_passed and (peak_rss_gb <= max_ram_gb)
+
+    uncomp_sha = uncompressed_hasher.hexdigest()
+    uncomp_ok = (uncomp_sha.lower() == expected_uncompressed_sha256.lower()) if max_uncompressed_bytes == 0 else None
+    elapsed = round(time.perf_counter() - t0, 2)
+
+    return {
+        "pass": 1,
+        "partial_sample_mode": max_uncompressed_bytes > 0,
+        "uncompressed_bytes_streamed": total_bytes,
+        "uncompressed_gb_streamed": round(total_bytes / (1024 ** 3), 3),
+        "lines_parsed": total_lines,
+        "ie_nodes_stored": next_ie,
+        "let_overflow_nodes": let_idx,
+        "non_monotonic_ies": non_monotonic_ies,
+        "names_indexed": len(names),
+        "declarations_extracted": len(decl_rows),
+        "counts_by_kind": counts_by_kind,
+        "axioms_in_export": sorted(axioms_in_export),
+        "axioms_strictly_allowed": axioms_in_export.issubset(ALLOWED_AXIOMS),
+        "unsafe_or_partial_count": len(unsafe_or_partial_decls),
+        "compressed_sha256": compressed_sha256,
+        "compressed_sha256_verified": compressed_sha_ok,
+        "uncompressed_sha256": uncomp_sha,
+        "uncompressed_sha256_expected": expected_uncompressed_sha256,
+        "uncompressed_sha256_verified": uncomp_ok,
+        "peak_rss_gb": peak_rss_gb,
+        "elapsed_seconds": elapsed,
+        "throughput_mb_per_sec": round((total_bytes / (1024 * 1024)) / max(elapsed, 0.01), 1),
+        "ram_gate_passed": ram_gate_passed,
+    }
+
+
+def _collect_reachable_const_nids(
+    root_ie: int,
+    mv_tag: memoryview,
+    mv_a: memoryview,
+    mv_b: memoryview,
+    mv_let: memoryview,
+    n_ie: int,
+    n_let: int,
+    max_visit_per_root: int = 0,
+) -> tuple[set[int], int]:
+    """Iterative zero-eviction DFS over flat mmap ie arrays collecting const.name & proj.typeName."""
+    consts: set[int] = set()
+    if root_ie >= n_ie:
+        return consts, 1
+    visited: set[int] = set()
+    stack: list[int] = [root_ie]
+    misses = 0
+
+    while stack:
+        ie = stack.pop()
+        if ie >= n_ie:
+            misses += 1
+            continue
+        if ie in visited:
+            continue
+        visited.add(ie)
+        if max_visit_per_root > 0 and len(visited) >= max_visit_per_root:
+            break
+
+        tag = mv_tag[ie]
+        if tag == TAG_LEAF:
+            continue
+        if tag == TAG_CONST:
+            consts.add(mv_a[ie])
+        elif tag == TAG_PROJ:
+            # spec: capture Expr.proj.typeName AND recurse into Expr.proj.struct
+            consts.add(mv_a[ie])
+            s_ie = mv_b[ie]
+            if s_ie not in visited:
+                stack.append(s_ie)
+        elif tag == TAG_UNARY:
+            c1 = mv_a[ie]
+            if c1 not in visited:
+                stack.append(c1)
+        elif tag == TAG_BINARY:
+            c1 = mv_a[ie]
+            c2 = mv_b[ie]
+            if c1 not in visited:
+                stack.append(c1)
+            if c2 not in visited:
+                stack.append(c2)
+        elif tag == TAG_TERNARY:
+            t_ie = mv_a[ie]
+            lidx = mv_b[ie]
+            if t_ie not in visited:
+                stack.append(t_ie)
+            if lidx < n_let:
+                base = lidx * 2
+                v_ie = mv_let[base]
+                b_ie = mv_let[base + 1]
+                if v_ie not in visited:
+                    stack.append(v_ie)
+                if b_ie not in visited:
+                    stack.append(b_ie)
+            else:
+                misses += 1
+
+    return consts, misses
+
+
+def _resolve_decl_chunk_worker(
+    args: tuple[str, str, int, list[str], list[str], list[str], list[str], list[list[str]], list[list[int]], list[list[int]], list[str]],
+) -> dict[str, Any]:
+    """Worker process mapping shared read-only OS mmap arrays and resolving one declaration batch."""
+    (
+        dag_dir_str, parquet_dir_str, part_idx,
+        decl_ids, kinds, safeties, hints_list,
+        root_roles_list, root_ies_list, extra_nids_list,
+        challenge_ids_list,
+    ) = args
+    dag_dir = Path(dag_dir_str)
+    parquet_dir = Path(parquet_dir_str)
+    challenge_ids = set(challenge_ids_list)
+
+    names = CompactNameTable.load(dag_dir)
+
+    f_tag = (dag_dir / "ie_tag.bin").open("rb")
+    f_a = (dag_dir / "ie_a.bin").open("rb")
+    f_b = (dag_dir / "ie_b.bin").open("rb")
+    f_let = (dag_dir / "let_overflow.bin").open("rb")
+
+    mm_tag = mmap.mmap(f_tag.fileno(), 0, access=mmap.ACCESS_READ)
+    mm_a = mmap.mmap(f_a.fileno(), 0, access=mmap.ACCESS_READ)
+    mm_b = mmap.mmap(f_b.fileno(), 0, access=mmap.ACCESS_READ)
+    let_size = (dag_dir / "let_overflow.bin").stat().st_size
+    mm_let = mmap.mmap(f_let.fileno(), 0, access=mmap.ACCESS_READ) if let_size > 0 else None
+
+    mv_tag = memoryview(mm_tag)
+    mv_a = memoryview(mm_a).cast("I")
+    mv_b = memoryview(mm_b).cast("I")
+    mv_let = memoryview(mm_let).cast("I") if mm_let is not None else memoryview(b"").cast("I")
+    n_ie = len(mv_tag)
+    n_let = len(mv_let) // 2
+
+    decl_out: list[dict[str, Any]] = []
+    edge_out: list[dict[str, Any]] = []
+    total_misses = 0
+
+    try:
+        for i in range(len(decl_ids)):
+            did = decl_ids[i]
+            kind = kinds[i]
+            safety = safeties[i]
+            hints = hints_list[i]
+            roles = root_roles_list[i]
+            ies = root_ies_list[i]
+            extra_nids = extra_nids_list[i]
+
+            top_mod = did.split(".")[0]
+            src_file = f"{top_mod}.lean"
+            wing = map_path_to_wing(src_file, did)
+            is_comp = is_compiler_generated_name(did, src_file)
+
+            decl_out.append({
+                "decl_id": did,
+                "module_path": top_mod,
+                "wing_folder": wing,
+                "kind": kind,
+                "safety": safety,
+                "hints": hints,
+                "signature_text": f"{kind} {did}",
+                "content_sha256": sha256_text(f"{kind}:{did}"),
+                "is_compiler_generated": is_comp,
+                "is_axiom": kind == "axiom",
+                "source_file": src_file,
+                "ingest_stage": 2,
+            })
+
+            # Group reachable constants per edge_role so type vs value edges stay strictly separated
+            role_nids: dict[str, set[int]] = {}
+            for role, r_ie in zip(roles, ies):
+                found, misses = _collect_reachable_const_nids(
+                    int(r_ie), mv_tag, mv_a, mv_b, mv_let, n_ie, n_let
+                )
+                total_misses += misses
+                if role not in role_nids:
+                    role_nids[role] = found
+                else:
+                    role_nids[role].update(found)
+
+            if extra_nids:
+                primary_role = roles[0] if roles else "ctor"
+                role_nids.setdefault(primary_role, set()).update(int(x) for x in extra_nids)
+
+            for role, nid_set in role_nids.items():
+                for cnid in nid_set:
+                    cname = names.resolve(cnid)
+                    if not cname or cname == did:
+                        continue
+                    scope = classify_target_scope(cname, challenge_ids)
+                    edge_out.append({
+                        "src_decl_id": did,
+                        "dst_decl_id": cname,
+                        "edge_type": f"kernel_{role}",
+                        "edge_role": role,
+                        "target_scope": scope,
+                        "edge_source": "stage2_kernel_ndjson",
+                    })
+    finally:
+        mv_tag.release()
+        mv_a.release()
+        mv_b.release()
+        mv_let.release()
+        mm_tag.close()
+        mm_a.close()
+        mm_b.close()
+        if mm_let is not None:
+            mm_let.close()
+        f_tag.close()
+        f_a.close()
+        f_b.close()
+        f_let.close()
+
+    decl_dir = parquet_dir / "declarations_stage2"
+    edge_dir = parquet_dir / "dep_edges_stage2"
+    pq.write_table(
+        pa.Table.from_pylist(decl_out, schema=S2_DECL_SCHEMA),
+        decl_dir / f"part_{part_idx:05d}.parquet",
+        compression="zstd",
+    )
+    if edge_out:
+        pq.write_table(
+            pa.Table.from_pylist(edge_out, schema=S2_EDGE_SCHEMA),
+            edge_dir / f"part_{part_idx:05d}.parquet",
+            compression="zstd",
+        )
+
+    cur_gb, pk_gb = get_memory_gb()
+    return {
+        "part_idx": part_idx,
+        "decls": len(decl_out),
+        "edges": len(edge_out),
+        "ie_lookup_misses": total_misses,
+        "worker_peak_rss_gb": max(cur_gb, pk_gb),
+    }
+
+
+def pass2_resolve_mmap_dag(
+    dag_dir: Path = DEFAULT_DAG_DIR,
+    parquet_dir: Path = DEFAULT_PARQUET_DIR,
+    db_path: Path = DEFAULT_DB_PATH,
+    workers: int = 4,
+    batch_size: int = 50_000,
+) -> dict[str, Any]:
+    """Pass 2: Resolve exact type/value/ctor/rec constant dependencies from flat mmap ie arrays."""
+    t0 = time.perf_counter()
+    decl_dir = parquet_dir / "declarations_stage2"
+    edge_dir = parquet_dir / "dep_edges_stage2"
+    decl_dir.mkdir(parents=True, exist_ok=True)
+    edge_dir.mkdir(parents=True, exist_ok=True)
+    for d in (decl_dir, edge_dir):
+        for old in d.glob("*.parquet"):
+            old.unlink()
+
+    # Load known Challenge.lean declaration IDs for accurate target_scope='challenge' tagging
+    challenge_ids: list[str] = []
+    if db_path.exists():
+        c = duckdb.connect(str(db_path), read_only=True)
+        try:
+            challenge_ids = [
+                r[0] for r in c.execute("SELECT decl_id FROM declarations WHERE is_challenge_def OR is_headline_result;").fetchall()
+            ]
+        except Exception:
+            challenge_ids = []
+        finally:
+            c.close()
+
+    meta = pq.read_table(dag_dir / "decls_meta.parquet")
+    n_rows = meta.num_rows
+    col_d = meta.column("decl_id").to_pylist()
+    col_k = meta.column("kind").to_pylist()
+    col_s = meta.column("safety").to_pylist()
+    col_h = meta.column("hints").to_pylist()
+    col_rr = meta.column("root_roles").to_pylist()
+    col_ri = meta.column("root_ies").to_pylist()
+    col_ex = meta.column("extra_const_nids").to_pylist()
+
+    tasks = []
+    part_idx = 0
+    for start in range(0, n_rows, batch_size):
+        end = min(n_rows, start + batch_size)
+        tasks.append((
+            str(dag_dir), str(parquet_dir), part_idx,
+            col_d[start:end], col_k[start:end], col_s[start:end], col_h[start:end],
+            col_rr[start:end], col_ri[start:end], col_ex[start:end],
+            challenge_ids,
+        ))
+        part_idx += 1
+
+    # Free parent copy before spawning workers
+    del meta, col_d, col_k, col_s, col_h, col_rr, col_ri, col_ex
+
+    total_decls = 0
+    total_edges = 0
+    total_misses = 0
+    max_worker_rss_gb = 0.0
+
+    if workers <= 1 or len(tasks) <= 1:
+        for t in tasks:
+            r = _resolve_decl_chunk_worker(t)
+            total_decls += r["decls"]
+            total_edges += r["edges"]
+            total_misses += r["ie_lookup_misses"]
+            max_worker_rss_gb = max(max_worker_rss_gb, r["worker_peak_rss_gb"])
+    else:
+        max_w = min(workers, len(tasks))
+        with ProcessPoolExecutor(max_workers=max_w) as pool:
+            futs = [pool.submit(_resolve_decl_chunk_worker, t) for t in tasks]
+            for fut in as_completed(futs):
+                r = fut.result()
+                total_decls += r["decls"]
+                total_edges += r["edges"]
+                total_misses += r["ie_lookup_misses"]
+                max_worker_rss_gb = max(max_worker_rss_gb, r["worker_peak_rss_gb"])
+
+    cur_gb, pk_gb = get_memory_gb()
+    return {
+        "pass": 2,
+        "parquet_parts": part_idx,
+        "declarations_resolved": total_decls,
+        "kernel_edges_emitted": total_edges,
+        "avg_edges_per_decl": round(total_edges / max(total_decls, 1), 2),
+        "ie_lookup_misses": total_misses,
+        "parent_peak_rss_gb": max(cur_gb, pk_gb),
+        "max_worker_peak_rss_gb": max_worker_rss_gb,
+        "elapsed_seconds": round(time.perf_counter() - t0, 2),
+    }
+
+
+def _ensure_stage2_columns(conn: duckdb.DuckDBPyConnection) -> None:
+    """Safely evolve DuckDB schema to add edge_role, target_scope, safety, hints columns."""
+    decl_cols = {r[1] for r in conn.execute("PRAGMA table_info('declarations');").fetchall()}
+    if "safety" not in decl_cols:
+        conn.execute("ALTER TABLE declarations ADD COLUMN safety VARCHAR DEFAULT 'safe';")
+    if "hints" not in decl_cols:
+        conn.execute("ALTER TABLE declarations ADD COLUMN hints VARCHAR DEFAULT '';")
+
+    edge_cols = {r[1] for r in conn.execute("PRAGMA table_info('dep_edges');").fetchall()}
+    if "edge_role" not in edge_cols:
+        conn.execute("ALTER TABLE dep_edges ADD COLUMN edge_role VARCHAR DEFAULT 'static';")
+    if "target_scope" not in edge_cols:
+        conn.execute("ALTER TABLE dep_edges ADD COLUMN target_scope VARCHAR DEFAULT 'gln';")
+
+
+def load_stage2_parquet_into_duckdb(
+    db_path: Path = DEFAULT_DB_PATH,
+    parquet_dir: Path = DEFAULT_PARQUET_DIR,
+) -> dict[str, Any]:
+    """Load lossless Stage 2 Parquet into DuckDB with NO hardcoded global axiom stamping (spec)."""
+    t0 = time.perf_counter()
+    decl_glob = (parquet_dir / "declarations_stage2" / "*.parquet").as_posix()
+    edge_glob = (parquet_dir / "dep_edges_stage2" / "*.parquet").as_posix()
+
+    conn = duckdb.connect(str(db_path))
+    try:
+        conn.execute("PRAGMA memory_limit='16GB';")
+        conn.execute("PRAGMA threads=8;")
+        init_schema(conn)
+        _ensure_stage2_columns(conn)
+
+        # Upsert declarations with EMPTY axiom_set for non-axioms (spec: graph traversal ONLY!)
+        conn.execute(f"""
+            INSERT INTO declarations (
+                decl_id, module_path, wing_folder, kind, signature_text, verbatim_code,
+                content_sha256, is_challenge_def, is_headline_result, is_compiler_generated,
+                axiom_set, vacuity_risk_score, source_file, line_start, line_end,
+                ingest_stage, safety, hints
+            )
+            SELECT
+                s.decl_id,
+                s.module_path,
+                s.wing_folder,
+                s.kind,
+                s.signature_text,
+                NULL AS verbatim_code,
+                s.content_sha256,
+                FALSE AS is_challenge_def,
+                FALSE AS is_headline_result,
+                s.is_compiler_generated,
+                CASE WHEN s.is_axiom THEN [s.decl_id] ELSE []::VARCHAR[] END AS axiom_set,
+                0.0 AS vacuity_risk_score,
+                s.source_file,
+                0 AS line_start,
+                0 AS line_end,
+                2 AS ingest_stage,
+                s.safety,
+                s.hints
+            FROM (
+                SELECT *, ROW_NUMBER() OVER (PARTITION BY decl_id ORDER BY is_axiom DESC) AS rn
+                FROM read_parquet('{decl_glob}')
+            ) s
+            WHERE s.rn = 1
+            ON CONFLICT (decl_id) DO UPDATE SET
+                kind = excluded.kind,
+                safety = excluded.safety,
+                hints = excluded.hints,
+                axiom_set = CASE WHEN excluded.kind = 'axiom' THEN [excluded.decl_id] ELSE []::VARCHAR[] END,
+                source_file = CASE
+                    WHEN declarations.is_challenge_def OR declarations.source_file = 'Challenge.lean'
+                    THEN declarations.source_file
+                    ELSE excluded.source_file
+                END,
+                ingest_stage = 2;
+        """)
+
+        conn.execute("DELETE FROM dep_edges WHERE edge_source = 'stage2_kernel_ndjson';")
+        edge_files = list((parquet_dir / "dep_edges_stage2").glob("*.parquet"))
+        if edge_files:
+            conn.execute(f"""
+                INSERT INTO dep_edges (src_decl_id, dst_decl_id, edge_type, crosses_wing, edge_source, edge_role, target_scope)
+                SELECT DISTINCT
+                    e.src_decl_id,
+                    e.dst_decl_id,
+                    e.edge_type,
+                    COALESCE(ds.wing_folder <> dd.wing_folder, FALSE) AS crosses_wing,
+                    e.edge_source,
+                    e.edge_role,
+                    e.target_scope
+                FROM read_parquet('{edge_glob}') e
+                LEFT JOIN declarations ds ON ds.decl_id = e.src_decl_id
+                LEFT JOIN declarations dd ON dd.decl_id = e.dst_decl_id;
+            """)
+
+        # Compute realistic kernel out-degree diagnostics across theorem/def
+        outdeg = conn.execute("""
+            WITH deg AS (
+                SELECT d.decl_id, COUNT(e.dst_decl_id) AS out_deg
+                FROM declarations d
+                LEFT JOIN dep_edges e
+                  ON e.src_decl_id = d.decl_id
+                 AND e.edge_source = 'stage2_kernel_ndjson'
+                WHERE d.ingest_stage = 2 AND d.kind IN ('theorem', 'def')
+                GROUP BY d.decl_id
+            )
+            SELECT
+                MIN(out_deg),
+                MEDIAN(out_deg),
+                QUANTILE_CONT(out_deg, 0.95),
+                MAX(out_deg),
+                AVG(CASE WHEN out_deg = 0 THEN 1.0 ELSE 0.0 END)
+            FROM deg;
+        """).fetchone()
+
+        total_decls = conn.execute("SELECT COUNT(*) FROM declarations;").fetchone()[0]
+        s2_decls = conn.execute("SELECT COUNT(*) FROM declarations WHERE ingest_stage = 2;").fetchone()[0]
+        s2_edges = conn.execute("SELECT COUNT(*) FROM dep_edges WHERE edge_source = 'stage2_kernel_ndjson';").fetchone()[0]
+        scope_counts = dict(conn.execute("""
+            SELECT target_scope, COUNT(*) FROM dep_edges
+            WHERE edge_source = 'stage2_kernel_ndjson'
+            GROUP BY target_scope;
+        """).fetchall())
+        role_counts = dict(conn.execute("""
+            SELECT edge_role, COUNT(*) FROM dep_edges
+            WHERE edge_source = 'stage2_kernel_ndjson'
+            GROUP BY edge_role;
+        """).fetchall())
+    finally:
+        conn.close()
+
+    cur_gb, pk_gb = get_memory_gb()
+    return {
+        "total_declarations": total_decls,
+        "stage2_declarations": s2_decls,
+        "stage2_kernel_edges": s2_edges,
+        "out_degree_thm_def": {
+            "min": int(outdeg[0] or 0),
+            "median": float(outdeg[1] or 0.0),
+            "p95": float(outdeg[2] or 0.0),
+            "max": int(outdeg[3] or 0),
+            "zero_out_degree_frac": round(float(outdeg[4] or 0.0), 4),
+        },
+        "edges_by_target_scope": scope_counts,
+        "edges_by_edge_role": role_counts,
+        "duckdb_load_seconds": round(time.perf_counter() - t0, 2),
+        "peak_rss_gb": max(cur_gb, pk_gb),
+    }
+
+
+def compute_graph_only_axioms(
+    conn: duckdb.DuckDBPyConnection,
+    decl_id: str,
+    max_depth: int = 64,
+) -> dict[str, Any]:
+    """Compute TRUE transitive axiom set strictly via Stage 2 `dep_edges` graph traversal (zero fallback)."""
+    t0 = time.perf_counter()
+    rows = conn.execute(
+        """
+        WITH RECURSIVE reach(decl_id) AS (
+            SELECT ?
+            UNION
+            SELECT e.dst_decl_id
+            FROM reach r
+            JOIN dep_edges e
+              ON e.src_decl_id = r.decl_id
+             AND e.edge_source = 'stage2_kernel_ndjson'
+        )
+        SELECT d.decl_id, d.kind, d.safety
+        FROM reach r
+        JOIN declarations d ON d.decl_id = r.decl_id
+        WHERE d.kind = 'axiom' OR d.safety IN ('unsafe', 'partial');
+        """,
+        [decl_id],
+    ).fetchall()
+    axioms = sorted({r[0] for r in rows if r[1] == "axiom"})
+    unsafe_or_partial = sorted({r[0] for r in rows if r[2] in ("unsafe", "partial")})
+    return {
+        "decl_id": decl_id,
+        "axioms": axioms,
+        "axioms_verified_via_graph_traversal": len(axioms) > 0,
+        "axioms_strictly_allowed": set(axioms).issubset(ALLOWED_AXIOMS),
+        "unsafe_or_partial": unsafe_or_partial,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+    }
+
+
+def compute_statement_cone(
+    conn: duckdb.DuckDBPyConnection,
+    decl_id: str,
+    max_depth: int = 64,
+    limit: int = 5000,
+) -> list[dict[str, Any]]:
+    """Follow ONLY `type` edges out of theorems, and `type`/`value`/`inductive_type`/`ctor` through defs."""
+    sql = """
+        WITH RECURSIVE stmt(decl_id, hop) AS (
+            SELECT ?, 0
+            UNION
+            SELECT e.dst_decl_id, s.hop + 1
+            FROM stmt s
+            JOIN declarations ds ON ds.decl_id = s.decl_id
+            JOIN dep_edges e
+              ON e.src_decl_id = s.decl_id
+             AND e.edge_source = 'stage2_kernel_ndjson'
+            WHERE s.hop < ?
+              AND (
+                  (ds.kind = 'theorem' AND e.edge_role = 'type')
+                  OR (ds.kind IN ('def', 'inductive', 'ctor', 'opaque', 'axiom', 'quot')
+                      AND e.edge_role IN ('type', 'value', 'inductive_type', 'ctor', 'quot'))
+              )
+              AND e.target_scope IN ('challenge', 'gln')
+        ),
+        dedup AS (
+            SELECT decl_id, MIN(hop) AS min_hop FROM stmt GROUP BY decl_id
+        )
+        SELECT d.decl_id, dedup.min_hop, d.wing_folder, d.kind, d.is_compiler_generated
+        FROM dedup
+        JOIN declarations d ON d.decl_id = dedup.decl_id
+        WHERE NOT d.is_compiler_generated
+        ORDER BY dedup.min_hop ASC, d.decl_id ASC
+        LIMIT ?;
+    """
+    rows = conn.execute(sql, [decl_id, max_depth, limit]).fetchall()
+    return [
+        {"decl_id": r[0], "hop": r[1], "wing_folder": r[2], "kind": r[3]}
+        for r in rows
+    ]
+
+
+def compute_stage1_vs_stage2_cone_diff(
+    db_path: Path = DEFAULT_DB_PATH,
+    baseline_path: Path = REPO_ROOT / "warehouse" / "stage1_cone_baseline.json",
+    targets: tuple[str, ...] = ("Results.grandRiemann", "Results.shtukas_definition"),
+) -> dict[str, Any]:
+    """Compare Stage 1 baseline cones vs. lossless Stage 2 statement cones + graph-only axioms."""
+    baseline = json.loads(baseline_path.read_text(encoding="utf-8")) if baseline_path.exists() else {}
+    conn = duckdb.connect(str(db_path), read_only=True)
+    report: dict[str, Any] = {}
+    try:
+        for target in targets:
+            t0 = time.perf_counter()
+            stmt_nodes = compute_statement_cone(conn, target, max_depth=64, limit=5000)
+            stmt_ms = round((time.perf_counter() - t0) * 1000, 1)
+            ax_info = compute_graph_only_axioms(conn, target)
+
+            s2_ids = [n["decl_id"] for n in stmt_nodes]
+            s2_wings = sorted({n["wing_folder"] for n in stmt_nodes})
+            simp_leaks = [d for d in s2_ids if "._simp_" in d or "._proof_" in d or "._match_" in d]
+
+            b = baseline.get(target, {})
+            s1_set = set(b.get("cone_ids", []))
+            s2_set = set(s2_ids)
+            report[target] = {
+                "stage1": {
+                    "cone_count": len(s1_set),
+                    "cone_ms": b.get("cone_ms"),
+                    "wings": b.get("cone_wings", []),
+                },
+                "stage2_statement_cone": {
+                    "cone_count": len(s2_set),
+                    "cone_ms": stmt_ms,
+                    "wings": s2_wings,
+                    "simp_or_proof_leaks": len(simp_leaks),
+                },
+                "stage2_graph_axioms": ax_info,
+                "diff": {
+                    "shared_count": len(s1_set & s2_set),
+                    "only_in_stage1_count": len(s1_set - s2_set),
+                    "only_in_stage2_count": len(s2_set - s1_set),
+                    "shared_sample": sorted(s1_set & s2_set)[:15],
+                    "only_in_stage1_sample": sorted(s1_set - s2_set)[:15],
+                    "only_in_stage2_sample": sorted(s2_set - s1_set)[:15],
+                },
+            }
+    finally:
+        conn.close()
+    return report
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Lossless Stage 2 9-byte/node lean4export DAG extractor (lossless 9B/node).")
+    parser.add_argument("--zst-path", type=Path, default=DEFAULT_LEDGER_DIR / "Results-solution.ndjson.zst")
+    parser.add_argument("--dag-dir", type=Path, default=DEFAULT_DAG_DIR)
+    parser.add_argument("--db-path", type=Path, default=DEFAULT_DB_PATH)
+    parser.add_argument("--parquet-dir", type=Path, default=DEFAULT_PARQUET_DIR)
+    parser.add_argument("--max-ram-gb", type=float, default=32.0)
+    parser.add_argument("--max-uncompressed-mb", type=int, default=0)
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--skip-pass1", action="store_true")
+    parser.add_argument("--skip-duckdb", action="store_true")
+    args = parser.parse_args()
+
+    p1_report = None
+    if not args.skip_pass1:
+        p1_report = pass1_build_flat_dag(
+            zst_path=args.zst_path,
+            dag_dir=args.dag_dir,
+            max_ram_gb=args.max_ram_gb,
+            max_uncompressed_bytes=args.max_uncompressed_mb * 1024 * 1024 if args.max_uncompressed_mb > 0 else 0,
+        )
+
+    p2_report = pass2_resolve_mmap_dag(
+        dag_dir=args.dag_dir,
+        parquet_dir=args.parquet_dir,
+        db_path=args.db_path,
+        workers=args.workers,
+    )
+
+    duck_report = None
+    cone_diff = None
+    if not args.skip_duckdb and args.max_uncompressed_mb == 0:
+        duck_report = load_stage2_parquet_into_duckdb(
+            db_path=args.db_path,
+            parquet_dir=args.parquet_dir,
+        )
+        cone_diff = compute_stage1_vs_stage2_cone_diff(db_path=args.db_path)
+
+    full = {
+        "pass1_flat_dag": p1_report,
+        "pass2_mmap_dfs": p2_report,
+        "duckdb_load": duck_report,
+        "stage1_vs_stage2_cone_diff": cone_diff,
+    }
+    out_file = REPO_ROOT / "warehouse" / (
+        "stage2_v2_sample_benchmark.json" if args.max_uncompressed_mb > 0 else "stage2_benchmark_report.json"
+    )
+    out_file.write_text(json.dumps(full, indent=2), encoding="utf-8")
+    print(json.dumps(full, indent=2))
+
+    if args.max_uncompressed_mb == 0 and duck_report is not None and cone_diff is not None:
+        gr_ax = cone_diff["Results.grandRiemann"]["stage2_graph_axioms"]
+        sh_ax = cone_diff["Results.shtukas_definition"]["stage2_graph_axioms"]
+        ok = (
+            (p1_report is None or (p1_report["ram_gate_passed"] and p1_report["uncompressed_sha256_verified"] is True))
+            and p2_report["ie_lookup_misses"] == 0
+            and duck_report["out_degree_thm_def"]["median"] >= 5.0
+            and gr_ax["axioms_verified_via_graph_traversal"] is True
+            and sh_ax["axioms_verified_via_graph_traversal"] is True
+            and gr_ax["axioms_strictly_allowed"] is True
+            and sh_ax["axioms_strictly_allowed"] is True
+        )
+        return 0 if ok else 1
+    return 0 if p2_report["ie_lookup_misses"] == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

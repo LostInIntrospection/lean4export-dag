@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "lean4export-dag"
+version = "0.1.0"
+description = "Lossless 9-byte/node streaming lean4export 3.1.0 NDJSON to Parquet & DuckDB dependency-graph extractor"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "LostInIntrospection" }]
+requires-python = ">=3.11"
+dependencies = [
+    "duckdb>=1.1.0",
+    "orjson>=3.10.0",
+    "pyarrow>=18.0.0",
+    "zstandard>=0.23.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0"]
+
+[project.scripts]
+lean4export-dag = "lean4export_dag.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lean4export_dag"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
