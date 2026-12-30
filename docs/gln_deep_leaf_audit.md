@@ -12,7 +12,7 @@
 
 | Building Block | `Challenge.lean` Lines | Role in Stack | Mathlib / Classical Anchor | Verdict |
 |---|---|---|---|---|
-| `DeRhamPeriods` | `L2768` | Beneath `FontaineMazurTheory.IsDeRham` (`L2775–L2781`) | `PeriodRingTheory.BdR ℓ (AlgClosureIntegers ℤ_[ℓ] ℚ_[ℓ])` (`WittVector`, `ℤ_[ℓ]`, `ℚ_[ℓ]`) | `faithful_to_classical` |
+| `DeRhamPeriods` → `PeriodRingTheory.BdR` | `L2768`, `L2675–L2681` | Beneath `FontaineMazurTheory.IsDeRham` (`L2775–L2781`) | `BdR := FractionRing (AdicCompletion (kerThetaP p R) (Localization.Away p))` (`WittVector`, `ℤ_[ℓ]`, `ℚ_[ℓ]`, `AdicCompletion`, `FractionRing`) | `faithful_to_classical` |
 | `capelli` | `L4009–L4011` | Beneath `AutomorphicRepresentation.IsAut.centreFinite` (`L8623`) | Capelli determinant over `Equiv.Perm (Fin n)` and `elementaryLieDerivative` | `faithful_to_classical` |
 | `Ad` / `G` / `AdelicFunction` | `L3937`, `L3941`, `L8595` | Beneath `AutomorphicRepresentation.Rep` (`L8638`) | `GL (Fin n) (AdeleRing (𝓞 F) F) → ℂ` | `faithful_to_classical` |
 | `LocalCorrespondence.WD` | `L8061–L8067` | Beneath `IsLocalLanglandsCorrespondence` (`L8244`) | Smooth Frobenius-semisimple Weil–Deligne rep (`IsOpen`, `IsNilpotent N`, `ρ w * N = nrm 1 w • (N * ρ w)`, `Module.End.IsSemisimple`) | `faithful_to_classical` |
@@ -23,11 +23,18 @@
 
 ## Verbatim `Challenge.lean` Excerpts
 
-### 1. `DeRhamPeriods` (`L2768`) — Fontaine's $B_{\mathrm{dR}}$
+### 1. `DeRhamPeriods` (`L2768`) → `PeriodRingTheory.BdR` (`L2675–L2681`) — Fontaine's $B_{\mathrm{dR}}$
 ```lean
+-- Challenge.lean:L2768
 abbrev DeRhamPeriods : Type := PeriodRingTheory.BdR ℓ (PeriodRingTheory.AlgClosureIntegers ℤ_[ℓ] ℚ_[ℓ])
+
+-- Challenge.lean:L2675-L2681 (unfolding PeriodRingTheory.BdR)
+abbrev AinfP : Type := Localization.Away (p : Ainf p R)
+def kerThetaP : Ideal (AinfP p R) := (kerTheta p R).map (algebraMap _ _)
+abbrev DeRhamPeriodRingPlus₂ : Type := AdicCompletion (kerThetaP p R) (AinfP p R)
+abbrev BdR : Type := FractionRing (DeRhamPeriodRingPlus₂ p R)
 ```
-- **Check:** Grounded directly in Mathlib's $\mathbb{Z}_\ell$, $\mathbb{Q}_\ell$, and Witt-vector-based period ring construction (`PeriodRingTheory.BdR`, `L2797+`), not an abstract opaque field.
+- **Check:** Unfolding `BdR` confirms Fontaine's textbook construction directly over Mathlib's `Localization.Away`, `AdicCompletion`, and `FractionRing`: $B_{\mathrm{dR}}^+ = \widehat{A_{\mathrm{inf}}[1/p]}_{(\ker \theta)}$ (`DeRhamPeriodRingPlus₂`) and $B_{\mathrm{dR}} = \mathrm{Frac}(B_{\mathrm{dR}}^+)$ (`BdR`), with `zp : ℤ_[p] →+* DeRhamPeriodRingPlus₂ p R` (`L2690`) built via `WittVector.map` and `WittVector.equiv`. *(The underlying `Ainf` / `kerTheta` / `PreTilt` definitions sit one hop deeper in `PeriodRingTheory` for specialist review.)*
 
 ### 2. `capelli` (`L4009–L4011`) — Center of the Universal Enveloping Algebra $\mathfrak{Z}(\mathfrak{g})$
 ```lean
