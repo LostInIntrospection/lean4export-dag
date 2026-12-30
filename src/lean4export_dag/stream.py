@@ -165,24 +165,59 @@ GLN_KNOWN_TOP_MODULES = frozenset({
 })
 
 
+_MATHLIB_COLLISION_ROOTS = frozenset({
+    "Mathlib", "Lean", "Std", "Init", "AlgebraicGeometry", "IsDedekindDomain",
+    "CategoryTheory", "MeasureTheory", "NumberTheory", "LinearAlgebra", "Topology",
+    "Analysis", "Data", "RingTheory", "FieldTheory", "GroupTheory", "Order",
+    "Set", "Finset", "Matrix", "Complex", "Real", "Polynomial", "Ideal",
+})
+
+
+def load_decl_list(path: Path) -> set[str]:
+    """Load an exact declaration-ID allowlist from a newline-delimited .txt or JSON file (e.g. comparator.json)."""
+    if not path.exists():
+        raise FileNotFoundError(f"Declaration list file not found: {path}")
+    raw = path.read_text(encoding="utf-8").strip()
+    if not raw:
+        return set()
+    if path.suffix.lower() == ".json":
+        obj = json.loads(raw)
+        if isinstance(obj, list):
+            return {str(x).strip() for x in obj if str(x).strip()}
+        if isinstance(obj, dict) and "theorem_names" in obj:
+            return {str(x).strip() for x in obj["theorem_names"] if str(x).strip()}
+        raise ValueError(f"Unsupported JSON declaration list format in {path}")
+    return {ln.strip() for ln in raw.splitlines() if ln.strip() and not ln.strip().startswith("#")}
+
+
 def discover_project_namespaces(
     project_root: Path | None = None,
     challenge_file: Path | None = None,
 ) -> tuple[set[str], set[str]]:
-    """Dynamically discover project top-level namespaces and Challenge.lean declaration roots from source."""
+    """Dynamically discover project top-level namespaces from source (excluding known Mathlib root collisions).
+
+    Raises FileNotFoundError if an explicitly supplied path does not exist.
+    """
+    if project_root is not None and not project_root.exists():
+        raise FileNotFoundError(f"Project root directory not found: {project_root}")
+    if challenge_file is not None and not challenge_file.exists():
+        raise FileNotFoundError(f"Challenge file not found: {challenge_file}")
+
     project_ns: set[str] = set()
     challenge_ns: set[str] = set()
     ns_re = re.compile(r"^[ \t]*namespace\s+([^\s.]+)")
 
-    if project_root and project_root.exists():
+    if project_root is not None:
         for entry in project_root.iterdir():
             name = entry.name
             if name.startswith(".") or name in ("lake-packages", ".lake", "build"):
                 continue
-            if entry.is_dir() and (entry.name[0].isupper()):
+            if entry.is_dir() and name[0].isupper() and name not in _MATHLIB_COLLISION_ROOTS:
                 project_ns.add(name)
             elif entry.is_file() and name.endswith(".lean") and name[0].isupper():
-                project_ns.add(name[:-5])
+                stem = name[:-5]
+                if stem not in _MATHLIB_COLLISION_ROOTS:
+                    project_ns.add(stem)
         ch = challenge_file or (project_root / "Challenge.lean")
     else:
         ch = challenge_file
@@ -192,7 +227,7 @@ def discover_project_namespaces(
             m = ns_re.match(line)
             if m:
                 top = m.group(1)
-                if top not in ("Mathlib", "Lean", "Std", "Init", "AlgebraicGeometry", "CategoryTheory"):
+                if top not in _MATHLIB_COLLISION_ROOTS:
                     project_ns.add(top)
                     challenge_ns.add(top)
 
@@ -264,6 +299,15 @@ def get_memory_gb() -> tuple[float, float]:
                 round(pmc.WorkingSetSize / (1024 ** 3), 4),
                 round(pmc.PeakWorkingSetSize / (1024 ** 3), 4),
             )
+    else:
+        try:
+            import resource
+            ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            # macOS reports bytes; Linux reports kilobytes
+            gb = ru / (1024 ** 3) if sys.platform == "darwin" else ru / (1024 ** 2)
+            return round(gb, 4), round(gb, 4)
+        except Exception:
+            pass
     return 0.0, 0.0
 
 
@@ -662,7 +706,10 @@ def pass1_build_flat_dag(
     ram_gate_passed = ram_gate_passed and (peak_rss_gb <= max_ram_gb)
 
     uncomp_sha = uncompressed_hasher.hexdigest()
-    uncomp_ok = (uncomp_sha.lower() == expected_uncompressed_sha256.lower()) if max_uncompressed_bytes == 0 else None
+    if max_uncompressed_bytes > 0 or not expected_uncompressed_sha256:
+        uncomp_ok = None
+    else:
+        uncomp_ok = uncomp_sha.lower() == expected_uncompressed_sha256.lower()
     elapsed = round(time.perf_counter() - t0, 2)
 
     return {
@@ -908,6 +955,7 @@ def pass2_resolve_mmap_dag(
     batch_size: int = 50_000,
     project_root: Path | None = None,
     challenge_file: Path | None = None,
+    decl_list_file: Path | None = None,
 ) -> dict[str, Any]:
     """Pass 2: Resolve exact type/value/ctor/rec constant dependencies from flat mmap ie arrays."""
     t0 = time.perf_counter()
@@ -922,18 +970,21 @@ def pass2_resolve_mmap_dag(
     discovered_ns, _ = discover_project_namespaces(project_root=project_root, challenge_file=challenge_file)
     project_ns_list = sorted(discovered_ns | set(GLN_KNOWN_TOP_MODULES)) if discovered_ns else []
 
-    # Load known Challenge.lean declaration IDs for accurate target_scope='challenge' tagging
-    challenge_ids: list[str] = []
+    # Load exact declaration IDs from --decl-list (preferred) and/or existing DuckDB Stage 1
+    challenge_id_set: set[str] = set()
+    if decl_list_file is not None:
+        challenge_id_set |= load_decl_list(decl_list_file)
     if db_path.exists():
         c = duckdb.connect(str(db_path), read_only=True)
         try:
-            challenge_ids = [
+            challenge_id_set.update(
                 r[0] for r in c.execute("SELECT decl_id FROM declarations WHERE is_challenge_def OR is_headline_result;").fetchall()
-            ]
+            )
         except Exception:
-            challenge_ids = []
+            pass
         finally:
             c.close()
+    challenge_ids = sorted(challenge_id_set)
 
     meta = pq.read_table(dag_dir / "decls_meta.parquet")
     n_rows = meta.num_rows
@@ -1151,8 +1202,20 @@ def compute_graph_only_axioms(
     decl_id: str,
     max_depth: int = 64,
 ) -> dict[str, Any]:
-    """Compute TRUE transitive axiom set strictly via Stage 2 `dep_edges` graph traversal (zero fallback)."""
+    """Compute TRUE transitive axiom set strictly via Stage 2 `dep_edges` graph traversal (fail-closed)."""
     t0 = time.perf_counter()
+    exists = conn.execute("SELECT 1 FROM declarations WHERE decl_id = ? LIMIT 1;", [decl_id]).fetchone()
+    if exists is None:
+        return {
+            "decl_id": decl_id,
+            "found": False,
+            "axioms": [],
+            "axioms_verified_via_graph_traversal": False,
+            "axioms_strictly_allowed": False,
+            "unsafe_or_partial": [],
+            "error": "declaration_not_found",
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+        }
     rows = conn.execute(
         """
         WITH RECURSIVE reach(decl_id) AS (
@@ -1175,22 +1238,28 @@ def compute_graph_only_axioms(
     unsafe_or_partial = sorted({r[0] for r in rows if r[2] in ("unsafe", "partial")})
     return {
         "decl_id": decl_id,
+        "found": True,
         "axioms": axioms,
-        "axioms_verified_via_graph_traversal": len(axioms) > 0,
-        "axioms_strictly_allowed": set(axioms).issubset(ALLOWED_AXIOMS),
+        "axioms_verified_via_graph_traversal": True,
+        "axioms_strictly_allowed": set(axioms).issubset(ALLOWED_AXIOMS) and len(unsafe_or_partial) == 0,
         "unsafe_or_partial": unsafe_or_partial,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
     }
 
 
-def compute_statement_cone(
+def compute_statement_cone_checked(
     conn: duckdb.DuckDBPyConnection,
     decl_id: str,
     max_depth: int = 64,
     limit: int = 5000,
-) -> list[dict[str, Any]]:
-    """Follow ONLY `type` edges out of theorems, and `type`/`value`/`inductive_type`/`ctor` through defs."""
-    sql = """
+) -> dict[str, Any]:
+    """Follow `type` edges out of theorems and `type`/`value`/`inductive_type`/`ctor` through defs, reporting truncation."""
+    exists = conn.execute("SELECT 1 FROM declarations WHERE decl_id = ? LIMIT 1;", [decl_id]).fetchone()
+    if exists is None:
+        return {"decl_id": decl_id, "found": False, "nodes": [], "count": 0, "truncated": False, "error": "declaration_not_found"}
+
+    limit_clause = f"LIMIT {int(limit) + 1}" if limit and limit > 0 else ""
+    sql = f"""
         WITH RECURSIVE stmt(decl_id, hop) AS (
             SELECT ?, 0
             UNION
@@ -1216,13 +1285,24 @@ def compute_statement_cone(
         JOIN declarations d ON d.decl_id = dedup.decl_id
         WHERE NOT d.is_compiler_generated
         ORDER BY dedup.min_hop ASC, d.decl_id ASC
-        LIMIT ?;
+        {limit_clause};
     """
-    rows = conn.execute(sql, [decl_id, max_depth, limit]).fetchall()
-    return [
-        {"decl_id": r[0], "hop": r[1], "wing_folder": r[2], "kind": r[3]}
-        for r in rows
-    ]
+    rows = conn.execute(sql, [decl_id, max_depth]).fetchall()
+    truncated = bool(limit and limit > 0 and len(rows) > limit)
+    if truncated:
+        rows = rows[:limit]
+    nodes = [{"decl_id": r[0], "hop": r[1], "wing_folder": r[2], "kind": r[3]} for r in rows]
+    return {"decl_id": decl_id, "found": True, "nodes": nodes, "count": len(nodes), "truncated": truncated}
+
+
+def compute_statement_cone(
+    conn: duckdb.DuckDBPyConnection,
+    decl_id: str,
+    max_depth: int = 64,
+    limit: int = 5000,
+) -> list[dict[str, Any]]:
+    """Follow ONLY `type` edges out of theorems, and `type`/`value`/`inductive_type`/`ctor` through defs."""
+    return compute_statement_cone_checked(conn, decl_id, max_depth=max_depth, limit=limit)["nodes"]
 
 
 def compute_stage1_vs_stage2_cone_diff(
@@ -1286,6 +1366,8 @@ def main() -> int:
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--project-root", type=Path, default=None, help="Lean project root to discover project namespaces dynamically.")
     parser.add_argument("--challenge-file", type=Path, default=None, help="Optional Challenge.lean file to include in namespace discovery.")
+    parser.add_argument("--decl-list", type=Path, default=None, help="Exact declaration-ID allowlist (.txt or comparator.json) for target_scope='challenge'.")
+    parser.add_argument("--expected-sha256", type=str, default=None, help="Optional expected uncompressed SHA-256 hex digest.")
     parser.add_argument("--skip-pass1", action="store_true")
     parser.add_argument("--skip-duckdb", action="store_true")
     args = parser.parse_args()
@@ -1297,6 +1379,7 @@ def main() -> int:
             dag_dir=args.dag_dir,
             max_ram_gb=args.max_ram_gb,
             max_uncompressed_bytes=args.max_uncompressed_mb * 1024 * 1024 if args.max_uncompressed_mb > 0 else 0,
+            expected_uncompressed_sha256=args.expected_sha256 or "",
         )
 
     p2_report = pass2_resolve_mmap_dag(
@@ -1306,6 +1389,7 @@ def main() -> int:
         workers=args.workers,
         project_root=args.project_root,
         challenge_file=args.challenge_file,
+        decl_list_file=args.decl_list,
     )
 
     duck_report = None

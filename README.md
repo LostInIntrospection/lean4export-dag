@@ -5,7 +5,7 @@ Lossless, bounded-RAM streaming extractor for **Lean 4 `lean4export 3.1.0` `.ndj
 ## Why Use `lean4export-dag`?
 Standalone kernel checkers (such as Lean's paranoid kernel and `nanoda`) verify that proofs typecheck, **not** whether the theorem statements in a 37,779-line `Challenge.lean` mean what their names suggest. `lean4export-dag` converts massive `lean4export 3.1.0` `.ndjson.zst` exports (e.g. `constantterm/gln`'s `Results-solution.ndjson.zst` at **12.19 GB compressed / 99.74 GB uncompressed / 1.71 billion lines**) into a queryable DuckDB/Parquet dependency graph so reviewers can trace **every definition a theorem statement depends on** (`compute_statement_cone`), as well as compute graph-only transitive axioms (`compute_graph_only_axioms`).
 
-Pass `--project-root <path-to-lean-repo>` (or `--challenge-file Challenge.lean`) so project namespaces are discovered dynamically from source rather than relying on a static prefix list.
+Pass `--decl-list <names-Results.txt|comparator.json>` (recommended for exact declaration-level scope tagging without prefix collisions) and optionally `--project-root <path-to-lean-repo>`. Use a fresh DuckDB file when upgrading from earlier builds.
 
 `lean4export-dag` uses a two-pass flat binary representation (**9 bytes per `ie` node**):
 - **Pass 1 (Single-pass zstd stream + on-the-fly SHA-256):**
@@ -23,9 +23,11 @@ Pass `--project-root <path-to-lean-repo>` (or `--challenge-file Challenge.lean`)
 | Input archive | `12,186,304,173 B` compressed / `99,741,333,546 B` uncompressed (`1,714,615,667` lines) |
 | Pass 1 (`ie` nodes / names / decls) | `1,691,763,039` `ie` nodes (`0` non-monotonic), `20,514,151` names, `2,375,809` decls |
 | Pass 1 peak RSS & throughput | **`3.64 GB` RAM**, `70.3 MB/s` (`1,353s`), `14.45 GB` flat DAG on disk |
-| Pass 2 (`mmap` DFS, 4 workers) | **`246,216,165` kernel edges** (`0` lookup misses, `8.24 GB` max worker RSS, `509s`) |
+| Pass 2 (`mmap` DFS, 4 workers) | **`246,216,165` kernel edges*** (`0` lookup misses, `8.24 GB` max worker RSS, `509s`) |
 | DuckDB load peak RSS | **`16.44 GB` RAM** (`316s`) |
 | `unsafe` / `partial` declarations | `0` |
+
+*\*Benchmark measured prior to adding `inductive -> ctor` edges; total edge count with constructor links is slightly higher.*
 
 ## Quickstart
 

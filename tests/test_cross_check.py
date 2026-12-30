@@ -229,8 +229,10 @@ def test_dynamic_namespace_discovery_ctor_edges_and_null_cols(tmp_path: Path) ->
     dag_dir = tmp_path / "dag"
     pq_dir = tmp_path / "pq"
     db_path = tmp_path / "test.duckdb"
+    decl_list = tmp_path / "decls.txt"
+    decl_list.write_text("MyThm\nMyInd\nMyInd.mk\n", encoding="utf-8")
     pass1_build_flat_dag(zst_path, dag_dir, max_ram_gb=8.0)
-    pass2_resolve_mmap_dag(dag_dir, pq_dir, db_path=db_path, workers=1, project_root=proj)
+    pass2_resolve_mmap_dag(dag_dir, pq_dir, db_path=db_path, workers=1, project_root=proj, decl_list_file=decl_list)
     load_stage2_parquet_into_duckdb(db_path=db_path, parquet_dir=pq_dir)
 
     con = duckdb.connect(str(db_path), read_only=True)
@@ -239,6 +241,41 @@ def test_dynamic_namespace_discovery_ctor_edges_and_null_cols(tmp_path: Path) ->
         assert ax_col is None, f"Expected NULL for uncomputed axiom_set, got {ax_col}"
         assert sha_col is None, f"Expected NULL for uncomputed content_sha256, got {sha_col}"
         ax = compute_graph_only_axioms(con, "MyThm", max_depth=16)
-        assert ax["axioms"] == ["CustomAx"], f"inductive->ctor axiom missed: {ax}"
+        assert ax["found"] is True and ax["axioms"] == ["CustomAx"], f"inductive->ctor axiom missed: {ax}"
+
+        # Fail-closed check: missing declaration MUST NOT pass axioms_strictly_allowed
+        missing_ax = compute_graph_only_axioms(con, "DoesNotExist.Thm")
+        assert missing_ax["found"] is False
+        assert missing_ax["axioms_strictly_allowed"] is False
+        assert missing_ax["error"] == "declaration_not_found"
+
+        # Checked statement cone reports truncation explicitly
+        from lean4export_dag.stream import compute_statement_cone_checked
+        cone = compute_statement_cone_checked(con, "MyThm", limit=1)
+        assert cone["found"] is True and cone["count"] == 1 and cone["truncated"] is True
     finally:
         con.close()
+
+
+def test_fail_closed_paths_mathlib_collision_and_decl_list(tmp_path: Path) -> None:
+    """Verify missing paths raise FileNotFoundError, AlgebraicGeometry folder doesn't hijack Mathlib, and --decl-list works."""
+    import pytest
+    from lean4export_dag.stream import classify_target_scope, discover_project_namespaces, load_decl_list
+
+    with pytest.raises(FileNotFoundError):
+        discover_project_namespaces(project_root=tmp_path / "nonexistent_dir")
+    with pytest.raises(FileNotFoundError):
+        load_decl_list(tmp_path / "nonexistent.txt")
+
+    proj = tmp_path / "gln_collision"
+    (proj / "AlgebraicGeometry").mkdir(parents=True)
+    (proj / "Challenge.lean").write_text("namespace IsDedekindDomain\nend IsDedekindDomain\n", encoding="utf-8")
+    proj_ns, _ = discover_project_namespaces(project_root=proj)
+    assert "AlgebraicGeometry" not in proj_ns
+    assert "IsDedekindDomain" not in proj_ns
+    assert classify_target_scope("AlgebraicGeometry.Scheme", project_namespaces=proj_ns) == "mathlib"
+
+    decl_file = tmp_path / "names.txt"
+    decl_file.write_text("AlgebraicGeometry.MyCustomLocalDef\n", encoding="utf-8")
+    exact_ids = load_decl_list(decl_file)
+    assert classify_target_scope("AlgebraicGeometry.MyCustomLocalDef", challenge_ids=exact_ids, project_namespaces=proj_ns) == "challenge"
