@@ -1,8 +1,8 @@
-# Monolithic Stage 2 Metrics for All 29 `Results.*` Headlines (15 Verbatim-Audited + 14 Metrics-Only, v2)
+# Monolithic Stage 2 Metrics for All 29 `Results.*` Headlines (15 Verbatim-Audited + 14 Metrics-Only, v3)
 
 **Target Commit:** `constantterm/gln@2e2c0bfdd88ec0fd0bc137d3b503558aeb2d7474`  
 **Verification Export:** MIT `Results-solution.ndjson.zst` (`lean4export 3.1.0`, `99.74 GB` uncompressed, `2,375,809` exported declarations)  
-**DuckDB / Clean-Room Snapshot (v2):** `246,247,412` Stage 2 kernel edges (including all `31,247` `inductive -> ctor` links and exact Mathlib disambiguation of `7,536` `AlgebraicGeometry.*` declarations). Reproducible in <1 second directly from clean-room release `gln-2e2c0bfdd88e-stmt-v2` (`13,749` declarations, `426,531` edges).
+**DuckDB / Clean-Room Snapshot (v3):** `246,247,412` Stage 2 kernel edges with **single canonical `target_scope` per `decl_id`** (grounded in `Challenge.lean`, `comparator.json`, `names-Results.txt`, and repository source files + parent-to-child propagation; `0` contradictory labels, `0` misclassified `Challenge.lean`/`comparator.json` targets, `100%` `inductive -> ctor` links, and Mathlib `AlgebraicGeometry.Scheme`/`IsProper`/`IsAffine` tagged `'mathlib'`). Reproducible in <1 second from clean-room release `gln-2e2c0bfdd88e-stmt-v3` (`14,890` declarations, `444,384` edges).
 
 ---
 
@@ -11,8 +11,8 @@
 - **Exported axioms (`kind = 'axiom'`):** strictly `["Classical.choice", "Quot.sound", "propext"]` (`0` custom axioms)
 - **Non-safe declarations (`safety != 'safe'`):** **`0`** across all `2,375,809` Stage 2 declarations
 - **Unfiltered `_simp_*` leaks (`queries/01_statement_cone.sql`, counted BEFORE compiler-generated filtering):** **`0`** across all 29 headlines
-- **Structure-field reachability verified:** `Results.galois_to_automorphic` reaches `FontaineMazurTheory.IsDeRham` via `Model.Geometric` → `Model.Geometric.mk` (`depth = 4`).
-- **Mathlib scope verified:** `AlgebraicGeometry.Scheme`, `IsProper`, and `IsAffine` are `100%` tagged `'mathlib'` (`0` tagged `'gln'`).
+- **Contradictory `target_scope` labels:** **`0`** across all `246,247,412` Stage 2 edges and all `444,384` clean-room edges
+- **Structure-field reachability:** `100%` of project inductives linked to constructors (`Results.galois_to_automorphic` reaches `FontaineMazurTheory.IsDeRham` at depth 4).
 
 ---
 
@@ -22,32 +22,32 @@
 
 | # | Headline Theorem | `Challenge.lean` Lines | Raw Cone | Non-Comp Cone | Unfiltered `_simp_` | Mathlib/Core Leaves | `NumberField` | `AlgGeom/Cat` | `Alg/LinAlg` | `Cpx/Analysis` | `Measure` | `Topology` | Coverage |
 |---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| 1 | `Results.words` | `L37621–L37625` | 2,700 | 1,608 | 0 | 2,108 | 98 | 98 | 171 | 176 | 17 | 22 | Verbatim (`LLC` / `IsLocalLanglandsData`) |
-| 2 | `Results.cusp_forms_are_covers` | `L37627–L37628` | 1,357 | 995 | 0 | 1,530 | 81 | 0 | 122 | 145 | 19 | 11 | Metrics only |
-| 3 | `Results.ramanujan_selberg` | `L37630–L37632` | 755 | 612 | 0 | 1,195 | 71 | 0 *(+1 LSeries)* | 113 | 133 | 31 | 9 | Verbatim (`Model.Ramanujan` `‖z‖ = 1`) |
-| 4 | `Results.riemann_hypothesis_standard_and_pairs` | `L37634–L37637` | 689 | 573 | 0 | 1,044 | 57 | 0 | 92 | 114 | 14 | 6 | Verbatim (`_root_.RiemannHypothesis`) |
-| 5 | `Results.base_change_induction_strong_artin` | `L37639–L37641` | 1,596 | 1,024 | 0 | 1,704 | 86 | 1 | 144 | 149 | 14 | 20 | Verbatim (`Transfers` / `StrongArtin`) |
-| 6 | `Results.purity_and_riemann_hypothesis` | `L37643–L37645` | 1,569 | 1,016 | 0 | 1,634 | 76 | 0 *(+2 LSeries)* | 141 | 150 | 17 | 22 | Metrics only |
-| 7 | `Results.eigenvalue_one_quarter_implies_artin` | `L37647–L37648` | 889 | 725 | 0 | 1,281 | 78 | 0 *(+4 LSeries)* | 125 | 135 | 21 | 8 | Verbatim (`EigenvalueOneQuarterClassicalForms`) |
-| 8 | `Results.cusp_forms_equiv_irreducible_representations` | `L37650–L37656` | 2,025 | 1,551 | 0 | 1,767 | 87 | 0 *(+1 LSeries)* | 146 | 171 | 24 | 13 | Metrics only |
-| 9 | `Results.functoriality_all_representations` | `L37658–L37659` | 3,267 | 2,049 | 0 | 1,995 | 100 | 0 | 181 | 166 | 20 | 22 | Verbatim (`OtherForms` / `Forms.{transfer,trick,lift}`) |
-| 10 | `Results.galois_to_automorphic` | `L37661–L37662` | 2,066 | 1,179 | 0 | 1,851 | 81 | 95 *(+2 LSeries)* | 152 | 147 | 14 | 20 | Verbatim (`Field.GeometricRepresentations` / `Model.Geometric`) |
-| 11 | `Results.riemann_hypothesis_automorphic_and_sato_tate` | `L37664–L37670` | 1,375 | 1,049 | 0 | 1,559 | 83 | 96 | 136 | 138 | 16 | 11 | Verbatim (`LocalFactors` / `IsSerreFactors` / `LanglandsGroup`) |
-| 12 | `Results.automorphic_to_galois` | `L37672–L37675` | 2,102 | 1,188 | 0 | 1,695 | 83 | 0 | 155 | 141 | 14 | 20 | Verbatim (`Model.AdicReciprocity` / `IsAut`) |
-| 13 | `Results.arithmetic_representations_de_rham` | `L37677–L37679` | 1,322 | 803 | 0 | 1,542 | 74 | 0 | 130 | 144 | 17 | 21 | Metrics only |
-| 14 | `Results.weight_monodromy_theorem` | `L37681–L37682` | 1,852 | 954 | 0 | 1,670 | 60 | 96 | 148 | 136 | 12 | 20 | Metrics only |
-| 15 | `Results.artin_type_implies_artin` | `L37684` | 1,838 | 1,002 | 0 | 1,614 | 78 | 0 | 141 | 141 | 14 | 19 | Verbatim + Stage 2 metrics |
-| 16 | `Results.weights_zero_one_iff_abelian_varieties` | `L37686–L37690` | 1,653 | 1,052 | 0 | 1,897 | 80 | 119 *(+2 LSeries)* | 149 | 168 | 14 | 21 | Metrics only |
-| 17 | `Results.hasse_weil_smooth_proper` | `L37692–L37697` | 2,267 | 1,443 | 0 | 2,180 | 83 | 204 *(+2 LSeries)* | 162 | 168 | 15 | 26 | Metrics only |
-| 18 | `Results.section_conjecture_theorem` | `L37699–L37723` | 1,804 | 1,043 | 0 | 1,834 | 65 | 96 | 137 | 146 | 13 | 24 | Metrics only |
-| 19 | `Results.p_curvature_theorem` | `L37725–L37728` | 52 | 52 | 0 | 392 | 9 | 48 | 37 | 0 | 0 | 6 | Metrics only |
-| 20 | `Results.ramanujan` | `L37730` | 755 | 612 | 0 | 1,195 | 71 | 0 *(+1 LSeries)* | 113 | 133 | 31 | 9 | Verbatim (`type_of% @ramanujan_selberg`) |
-| 21 | `Results.riemannForMotives` | `L37732` | 3,147 | 1,923 | 0 | 2,352 | 89 | 204 *(+2 LSeries)* | 179 | 176 | 17 | 28 | Metrics only |
-| 22 | `Results.automorphyOfMotives` | `L37734` | 2,967 | 1,771 | 0 | 2,293 | 89 | 204 *(+2 LSeries)* | 175 | 171 | 15 | 26 | Metrics only |
-| 23 | `Results.grandRiemann` | `L37736` | 1,430 | 1,099 | 0 | 1,568 | 83 | 96 | 136 | 138 | 16 | 11 | Verbatim (`Model.GrandRiemann`) |
-| 24 | `Results.eigenvalueOneQuarter` | `L37738` | 2,181 | 1,293 | 0 | 1,881 | 97 | 0 *(+4 LSeries)* | 165 | 166 | 21 | 20 | Verbatim + Stage 2 metrics |
-| 25 | `Results.points_are_zeros_definition` | `L37753` | 521 | 401 | 0 | 699 | 0 | 0 | 37 | 86 | 21 | 9 | Verbatim (`faithful_to_stated_abstraction`) |
-| 26 | `Results.shtukas_definition` | `L37755` | 1,722 | 1,260 | 0 | 1,217 | 14 | 0 | 81 | 123 | 37 | 26 | Verbatim + Stage 2 metrics |
-| 27 | `Results.periodRings` | `L37757` | 800 | 364 | 0 | 688 | 18 | 0 | 84 | 22 | 0 | 3 | Metrics only |
-| 28 | `Results.arthurForm` | `L37770–L37773` | 78 | 52 | 0 | 354 | 19 | 0 | 27 | 24 | 6 | 0 | Metrics only |
-| 29 | `Results.genericTempered` | `L37775` | 65 | 47 | 0 | 352 | 18 | 0 | 30 | 28 | 7 | 2 | Metrics only |
+| 1 | `Results.words` | `L37621–L37625` | 3,692 | 2,139 | 0 | 2,117 | 98 | 126 | 175 | 139 | 18 | 24 | Verbatim (`LLC` / `IsLocalLanglandsData`) |
+| 2 | `Results.cusp_forms_are_covers` | `L37627–L37628` | 2,234 | 1,488 | 0 | 1,541 | 81 | 0 | 123 | 115 | 20 | 15 | Metrics only |
+| 3 | `Results.ramanujan_selberg` | `L37630–L37632` | 1,514 | 1,061 | 0 | 1,337 | 71 | 0 *(+1 LSeries)* | 114 | 104 | 32 | 14 | Verbatim (`Model.Ramanujan` `‖z‖ = 1`) |
+| 4 | `Results.riemann_hypothesis_standard_and_pairs` | `L37634–L37637` | 1,473 | 1,008 | 0 | 1,253 | 57 | 0 | 94 | 94 | 15 | 11 | Verbatim (`_root_.RiemannHypothesis`) |
+| 5 | `Results.base_change_induction_strong_artin` | `L37639–L37641` | 2,448 | 1,500 | 0 | 1,772 | 86 | 1 | 147 | 119 | 15 | 22 | Verbatim (`Transfers` / `StrongArtin`) |
+| 6 | `Results.purity_and_riemann_hypothesis` | `L37643–L37645` | 2,397 | 1,487 | 0 | 1,728 | 76 | 0 *(+2 LSeries)* | 145 | 119 | 18 | 24 | Metrics only |
+| 7 | `Results.eigenvalue_one_quarter_implies_artin` | `L37647–L37648` | 1,754 | 1,233 | 0 | 1,463 | 78 | 0 *(+4 LSeries)* | 127 | 108 | 22 | 13 | Verbatim (`EigenvalueOneQuarterClassicalForms`) |
+| 8 | `Results.cusp_forms_equiv_irreducible_representations` | `L37650–L37656` | 2,975 | 2,087 | 0 | 1,776 | 87 | 0 *(+1 LSeries)* | 149 | 138 | 25 | 16 | Metrics only |
+| 9 | `Results.functoriality_all_representations` | `L37658–L37659` | 4,197 | 2,562 | 0 | 2,029 | 100 | 0 | 183 | 135 | 21 | 24 | Verbatim (`OtherForms` / `Forms.{transfer,trick,lift}`) |
+| 10 | `Results.galois_to_automorphic` | `L37661–L37662` | 2,942 | 1,658 | 0 | 1,929 | 81 | 124 *(+2 LSeries)* | 155 | 116 | 15 | 22 | Verbatim (`Field.GeometricRepresentations` / `Model.Geometric`) |
+| 11 | `Results.riemann_hypothesis_automorphic_and_sato_tate` | `L37664–L37670` | 2,281 | 1,532 | 0 | 1,710 | 83 | 124 | 138 | 112 | 17 | 16 | Verbatim (`LocalFactors` / `IsSerreFactors` / `LanglandsGroup`) |
+| 12 | `Results.automorphic_to_galois` | `L37672–L37675` | 2,935 | 1,650 | 0 | 1,795 | 83 | 0 | 159 | 112 | 15 | 22 | Verbatim (`Model.AdicReciprocity` / `IsAut`) |
+| 13 | `Results.arithmetic_representations_de_rham` | `L37677–L37679` | 2,145 | 1,262 | 0 | 1,666 | 74 | 0 | 134 | 114 | 18 | 23 | Metrics only |
+| 14 | `Results.weight_monodromy_theorem` | `L37681–L37682` | 2,614 | 1,401 | 0 | 1,787 | 60 | 125 | 151 | 109 | 13 | 22 | Metrics only |
+| 15 | `Results.artin_type_implies_artin` | `L37684` | 2,631 | 1,457 | 0 | 1,728 | 78 | 0 | 144 | 113 | 15 | 21 | Verbatim + Stage 2 metrics |
+| 16 | `Results.weights_zero_one_iff_abelian_varieties` | `L37686–L37690` | 2,550 | 1,542 | 0 | 1,959 | 80 | 147 *(+2 LSeries)* | 153 | 136 | 15 | 23 | Metrics only |
+| 17 | `Results.hasse_weil_smooth_proper` | `L37692–L37697` | 3,410 | 2,028 | 0 | 2,183 | 84 | 238 *(+2 LSeries)* | 169 | 134 | 16 | 28 | Metrics only |
+| 18 | `Results.section_conjecture_theorem` | `L37699–L37723` | 2,554 | 1,486 | 0 | 1,942 | 65 | 96 | 140 | 134 | 13 | 25 | Metrics only |
+| 19 | `Results.p_curvature_theorem` | `L37725–L37728` | 292 | 210 | 0 | 504 | 10 | 60 | 49 | 0 | 0 | 7 | Metrics only |
+| 20 | `Results.ramanujan` | `L37730` | 1,514 | 1,061 | 0 | 1,337 | 71 | 0 *(+1 LSeries)* | 114 | 104 | 32 | 14 | Verbatim (`type_of% @ramanujan_selberg`) |
+| 21 | `Results.riemannForMotives` | `L37732` | 4,321 | 2,525 | 0 | 2,341 | 90 | 238 *(+2 LSeries)* | 186 | 140 | 18 | 30 | Metrics only |
+| 22 | `Results.automorphyOfMotives` | `L37734` | 4,120 | 2,359 | 0 | 2,291 | 90 | 238 *(+2 LSeries)* | 182 | 136 | 16 | 28 | Metrics only |
+| 23 | `Results.grandRiemann` | `L37736` | 2,336 | 1,582 | 0 | 1,719 | 83 | 124 | 138 | 112 | 17 | 16 | Verbatim (`Model.GrandRiemann`) |
+| 24 | `Results.eigenvalueOneQuarter` | `L37738` | 3,098 | 1,827 | 0 | 1,972 | 97 | 0 *(+4 LSeries)* | 169 | 131 | 22 | 22 | Verbatim + Stage 2 metrics |
+| 25 | `Results.points_are_zeros_definition` | `L37753` | 1,099 | 765 | 0 | 890 | 0 | 0 | 37 | 65 | 21 | 13 | Verbatim (`faithful_to_stated_abstraction`) |
+| 26 | `Results.shtukas_definition` | `L37755` | 2,448 | 1,703 | 0 | 1,302 | 14 | 0 | 83 | 82 | 37 | 27 | Verbatim + Stage 2 metrics |
+| 27 | `Results.periodRings` | `L37757` | 1,205 | 629 | 0 | 797 | 18 | 0 | 85 | 16 | 0 | 4 | Metrics only |
+| 28 | `Results.arthurForm` | `L37770–L37773` | 548 | 358 | 0 | 535 | 19 | 0 | 28 | 19 | 6 | 3 | Metrics only |
+| 29 | `Results.genericTempered` | `L37775` | 587 | 359 | 0 | 609 | 18 | 0 | 31 | 40 | 7 | 7 | Metrics only |
