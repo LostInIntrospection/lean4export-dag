@@ -89,11 +89,28 @@ def verify_csv_archive(archive_path: pathlib.Path, extra_patterns: list[re.Patte
         sys.exit(1)
 
     row_count = 0
+    seen_edge_scopes: dict[str, str] = {}
+    protected_library_prefixes = (
+        "Nat", "Int", "Rat", "Real", "Complex", "Classical.choice", "Quot.sound", "propext",
+        "Max", "IsField", "multiplicity",
+        "AlgebraicGeometry.Scheme", "AlgebraicGeometry.IsProper", "AlgebraicGeometry.IsAffine",
+    )
     for line_idx, row in enumerate(reader, start=2):
         row_count += 1
         if len(row) != expected["cols"]:
             print(f"FAIL [{archive_path.name}]: Malformed row at line {line_idx}: {row}")
             sys.exit(1)
+        if archive_path.name == "dep_edges_stmt.csv.zst":
+            dst, scope = row[1], row[3]
+            if dst in seen_edge_scopes and seen_edge_scopes[dst] != scope:
+                print(f"FAIL [{archive_path.name}]: Contradictory target_scope for {dst}: {seen_edge_scopes[dst]} vs {scope}")
+                sys.exit(1)
+            seen_edge_scopes[dst] = scope
+            if scope in ("challenge", "gln"):
+                for pref in protected_library_prefixes:
+                    if dst == pref or dst.startswith(pref + "."):
+                        print(f"FAIL [{archive_path.name}]: Library symbol {dst} misclassified as {scope} on line {line_idx}")
+                        sys.exit(1)
 
     print(f"PASS [{archive_path.name}]: {row_count:,} rows, {len(raw_compressed):,} B compressed, sha256={archive_sha[:16]}...")
     return row_count, archive_sha
