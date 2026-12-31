@@ -92,7 +92,7 @@ def verify_csv_archive(archive_path: pathlib.Path, extra_patterns: list[re.Patte
     seen_edge_scopes: dict[str, str] = {}
     protected_library_prefixes = (
         "Nat", "Int", "Rat", "Real", "Complex", "Classical.choice", "Quot.sound", "propext",
-        "Max", "IsField", "multiplicity",
+        "Max", "IsField", "multiplicity", "Rep",
         "AlgebraicGeometry.Scheme", "AlgebraicGeometry.IsProper", "AlgebraicGeometry.IsAffine",
     )
     for line_idx, row in enumerate(reader, start=2):
