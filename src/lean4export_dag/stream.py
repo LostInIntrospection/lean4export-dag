@@ -169,9 +169,17 @@ _MATHLIB_COLLISION_ROOTS = frozenset({
     "Mathlib", "Lean", "Std", "Init", "Lake", "Batteries",
     "AlgebraicGeometry", "IsDedekindDomain", "CategoryTheory", "MeasureTheory",
     "NumberTheory", "LinearAlgebra", "Topology", "Analysis", "Data",
-    "RingTheory", "FieldTheory", "GroupTheory", "Order", "Set", "Finset",
-    "Matrix", "Complex", "Real", "Rat", "Polynomial", "Ideal",
-    "Rep", "Max", "IsField", "multiplicity",
+    "RingTheory", "FieldTheory", "GroupTheory", "Order", "Set", "Finset", "Multiset",
+    "Matrix", "Complex", "Real", "Rat", "ENNReal", "NNReal", "EReal", "ZMod",
+    "Polynomial", "Ideal", "FractionalIdeal", "IntermediateField", "NumberField",
+    "LinearMap", "ContinuousLinearMap", "LinearEquiv", "Metric", "PMF", "Measure",
+    "ProbabilityTheory", "Filter", "UniformSpace", "NormedSpace", "InnerProductSpace",
+    "EuclideanSpace", "Module", "Submodule", "Algebra", "Subalgebra", "Ring", "Field",
+    "Group", "Subgroup", "AddSubgroup", "Submonoid", "AddSubmonoid", "Fintype",
+    "Equiv", "RingEquiv", "AlgEquiv", "MulEquiv", "AddEquiv", "RingHom", "MonoidHom",
+    "ContinuousMap", "Homeomorph", "OpenPartialHomeomorph", "PartialHomeomorph",
+    "AEMeasurable", "AEStronglyMeasurable", "Measurable", "QuotientGroup", "ZSpan",
+    "Besicovitch", "Rep", "Max", "IsField", "multiplicity",
 }) | LEAN_CORE_ROOTS
 
 

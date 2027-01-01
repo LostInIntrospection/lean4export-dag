@@ -1,20 +1,18 @@
 -- 07_custom_instances_and_shadowing.sql
--- Surface (A) non-library typeclass instances (`inst*`) reachable in statement cones and
--- (B) bare-name shadowing where a project/challenge declaration shares a leaf identifier
--- with a Mathlib or Lean core declaration present in the export.
+-- Surface (A) non-library typeclass instances (`inst*`) strictly inside project/challenge scope
+-- and (B) bare-name shadowing where a non-compiler project/challenge declaration shares a leaf
+-- identifier with a Mathlib or Lean core declaration present in the export.
 
 WITH project_decls AS (
     SELECT DISTINCT d.decl_id, d.kind, d.wing_folder
-    FROM declarations d
-    JOIN dep_edges e
-      ON (e.dst_decl_id = d.decl_id OR e.src_decl_id = d.decl_id)
-     AND e.edge_source = 'stage2_kernel_ndjson'
-    WHERE d.ingest_stage = 2
+    FROM dep_edges e
+    JOIN declarations d ON d.decl_id = e.dst_decl_id
+    WHERE e.edge_source = 'stage2_kernel_ndjson'
+      AND e.target_scope IN ('challenge', 'project', 'gln')
+      AND d.ingest_stage = 2
       AND NOT d.is_compiler_generated
-      AND (
-          (e.dst_decl_id = d.decl_id AND e.target_scope IN ('challenge', 'project', 'gln'))
-          OR d.wing_folder NOT IN ('Mathlib', 'Init', 'Std', 'Lean', 'Lake', 'Batteries')
-      )
+      AND d.decl_id NOT LIKE '%\_auto\_%' ESCAPE '\'
+      AND d.decl_id NOT LIKE '%\_hyg.%' ESCAPE '\'
 ),
 library_decls AS (
     SELECT DISTINCT e.dst_decl_id AS decl_id, d.kind
@@ -23,6 +21,8 @@ library_decls AS (
     WHERE e.edge_source = 'stage2_kernel_ndjson'
       AND e.target_scope IN ('mathlib', 'lean_core')
       AND NOT d.is_compiler_generated
+      AND d.decl_id NOT LIKE '%\_auto\_%' ESCAPE '\'
+      AND d.decl_id NOT LIKE '%\_hyg.%' ESCAPE '\'
 ),
 custom_instances AS (
     SELECT
@@ -44,6 +44,8 @@ shadowing AS (
       ON split_part(p.decl_id, '.', -1) = split_part(l.decl_id, '.', -1)
     WHERE p.decl_id != l.decl_id
       AND length(split_part(p.decl_id, '.', -1)) >= 4
+      AND p.kind IN ('def', 'inductive', 'opaque', 'axiom')
+      AND l.kind IN ('def', 'inductive', 'opaque', 'axiom')
 )
 SELECT * FROM custom_instances
 UNION ALL

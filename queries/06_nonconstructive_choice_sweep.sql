@@ -1,22 +1,33 @@
 -- 06_nonconstructive_choice_sweep.sql
--- Sweep the semantic statement cone of any target theorem (or all challenge-scoped roots)
--- for non-constructive choice primitives (`Classical.epsilon`, `Classical.choose`,
--- `Classical.indefiniteDescription`, `Nonempty.some`, `Quot.out`).
--- Works on both full lean4export-dag DuckDB and clean-room statement CSV bundles.
+-- Sweep the semantic statement cone of project/challenge theorems for non-constructive
+-- choice primitives (`Classical.epsilon`, `Classical.choose`,
+-- `Classical.indefiniteDescription`, `Nonempty.some`, `Quot.out`) called directly
+-- by project/challenge definitions (excluding internal Mathlib library calls).
 
-WITH RECURSIVE roots(decl_id) AS (
+WITH RECURSIVE project_nodes(decl_id) AS (
     SELECT DISTINCT dst_decl_id AS decl_id
     FROM dep_edges
     WHERE edge_source = 'stage2_kernel_ndjson'
-      AND target_scope = 'challenge'
-    UNION
-    SELECT DISTINCT src_decl_id AS decl_id
-    FROM dep_edges
-    WHERE edge_source = 'stage2_kernel_ndjson'
-      AND src_decl_id IN (
-          SELECT decl_id FROM declarations WHERE ingest_stage = 2 AND kind = 'theorem'
-      )
       AND target_scope IN ('challenge', 'project', 'gln')
+),
+roots(decl_id) AS (
+    -- Project/challenge theorems (roots whose type touches at least one project/challenge def
+    -- or which are themselves in project_nodes, and are not library theorems)
+    SELECT DISTINCT d.decl_id
+    FROM declarations d
+    WHERE d.ingest_stage = 2
+      AND d.kind = 'theorem'
+      AND NOT d.is_compiler_generated
+      AND (
+          d.decl_id IN (SELECT decl_id FROM project_nodes)
+          OR EXISTS (
+              SELECT 1 FROM dep_edges e
+              WHERE e.src_decl_id = d.decl_id
+                AND e.edge_source = 'stage2_kernel_ndjson'
+                AND e.edge_role = 'type'
+                AND e.target_scope IN ('challenge', 'project', 'gln')
+          )
+      )
 ),
 cone(root_id, decl_id, depth) AS (
     SELECT decl_id AS root_id, decl_id, 0 AS depth FROM roots

@@ -35,10 +35,13 @@ FORBIDDEN_DATA_PATTERNS: list[re.Pattern[bytes]] = [
 ]
 
 PROTECTED_LIBRARY_PREFIXES: tuple[str, ...] = (
-    "Nat", "Int", "Rat", "Real", "Complex", "Classical.choice", "Quot.sound", "propext",
+    "Nat", "Int", "Rat", "Real", "Complex", "ENNReal", "NNReal", "EReal", "ZMod",
+    "Classical.choice", "Quot.sound", "propext",
     "Max", "IsField", "multiplicity", "Rep",
+    "LinearMap", "ContinuousLinearMap", "LinearEquiv", "Metric", "PMF", "Measure",
+    "ProbabilityTheory", "Filter", "Submodule", "Module", "EuclideanSpace",
     "AlgebraicGeometry.Scheme", "AlgebraicGeometry.IsProper", "AlgebraicGeometry.IsAffine",
-    "Mathlib", "Init", "Std", "Lean", "Lake",
+    "Mathlib", "Init", "Std", "Lean", "Lake", "Batteries",
 )
 
 SCHEMA_ALLOWLIST: dict[str, dict[str, Any]] = {
@@ -234,6 +237,7 @@ def verify_cleanroom_bundle(
     actual_meta: dict[str, tuple[int, int, str]] = {}
     decl_ids_set: set[str] = set()
     edge_endpoints: list[tuple[str, str]] = []
+    project_top_namespaces: set[str] = set()
 
     for fname, expected in SCHEMA_ALLOWLIST.items():
         fpath = out_dir / fname
@@ -280,6 +284,7 @@ def verify_cleanroom_bundle(
                     )
                 seen_edge_scopes[dst] = scope
                 if scope in PROJECT_SCOPES:
+                    project_top_namespaces.add(dst.split(".", 1)[0])
                     for pref in PROTECTED_LIBRARY_PREFIXES:
                         if dst == pref or dst.startswith(pref + "."):
                             raise ValueError(
@@ -333,6 +338,7 @@ def verify_cleanroom_bundle(
     return {
         "verified": True,
         "orphan_edges": 0,
+        "project_top_namespaces": sorted(project_top_namespaces),
         "artifacts": {
             fn: {"row_count": rc, "compressed_bytes": cb, "sha256": sha}
             for fn, (rc, cb, sha) in actual_meta.items()
