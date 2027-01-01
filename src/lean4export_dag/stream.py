@@ -166,11 +166,13 @@ GLN_KNOWN_TOP_MODULES = frozenset({
 
 
 _MATHLIB_COLLISION_ROOTS = frozenset({
-    "Mathlib", "Lean", "Std", "Init", "AlgebraicGeometry", "IsDedekindDomain",
-    "CategoryTheory", "MeasureTheory", "NumberTheory", "LinearAlgebra", "Topology",
-    "Analysis", "Data", "RingTheory", "FieldTheory", "GroupTheory", "Order",
-    "Set", "Finset", "Matrix", "Complex", "Real", "Polynomial", "Ideal",
-})
+    "Mathlib", "Lean", "Std", "Init", "Lake", "Batteries",
+    "AlgebraicGeometry", "IsDedekindDomain", "CategoryTheory", "MeasureTheory",
+    "NumberTheory", "LinearAlgebra", "Topology", "Analysis", "Data",
+    "RingTheory", "FieldTheory", "GroupTheory", "Order", "Set", "Finset",
+    "Matrix", "Complex", "Real", "Rat", "Polynomial", "Ideal",
+    "Rep", "Max", "IsField", "multiplicity",
+}) | LEAN_CORE_ROOTS
 
 
 def load_decl_list(path: Path) -> set[str]:
@@ -184,8 +186,10 @@ def load_decl_list(path: Path) -> set[str]:
         obj = json.loads(raw)
         if isinstance(obj, list):
             return {str(x).strip() for x in obj if str(x).strip()}
-        if isinstance(obj, dict) and "theorem_names" in obj:
-            return {str(x).strip() for x in obj["theorem_names"] if str(x).strip()}
+        if isinstance(obj, dict) and ("theorem_names" in obj or "definition_names" in obj):
+            out = {str(x).strip() for x in obj.get("theorem_names", []) if str(x).strip()}
+            out |= {str(x).strip() for x in obj.get("definition_names", []) if str(x).strip()}
+            return out
         raise ValueError(f"Unsupported JSON declaration list format in {path}")
     return {ln.strip() for ln in raw.splitlines() if ln.strip() and not ln.strip().startswith("#")}
 
@@ -193,8 +197,9 @@ def load_decl_list(path: Path) -> set[str]:
 def discover_project_namespaces(
     project_root: Path | None = None,
     challenge_file: Path | None = None,
+    extra_namespaces: set[str] | None = None,
 ) -> tuple[set[str], set[str]]:
-    """Dynamically discover project top-level namespaces from source (excluding known Mathlib root collisions).
+    """Dynamically discover project top-level namespaces from source (excluding known Mathlib/Core collisions).
 
     Raises FileNotFoundError if an explicitly supplied path does not exist.
     """
@@ -206,11 +211,18 @@ def discover_project_namespaces(
     project_ns: set[str] = set()
     challenge_ns: set[str] = set()
     ns_re = re.compile(r"^[ \t]*namespace\s+([^\s.]+)")
+    skip_dirs = {".git", ".lake", "lake-packages", "build", ".venv", "__pycache__"}
+
+    if extra_namespaces:
+        for ns in extra_namespaces:
+            top = ns.split(".")[0].strip()
+            if top and top not in _MATHLIB_COLLISION_ROOTS:
+                project_ns.add(top)
 
     if project_root is not None:
         for entry in project_root.iterdir():
             name = entry.name
-            if name.startswith(".") or name in ("lake-packages", ".lake", "build"):
+            if name.startswith(".") or name in skip_dirs:
                 continue
             if entry.is_dir() and name[0].isupper() and name not in _MATHLIB_COLLISION_ROOTS:
                 project_ns.add(name)
@@ -218,6 +230,23 @@ def discover_project_namespaces(
                 stem = name[:-5]
                 if stem not in _MATHLIB_COLLISION_ROOTS:
                     project_ns.add(stem)
+
+        # Also scan namespace declarations across project .lean files (excluding .lake/build)
+        for root_dir, dirnames, filenames in os.walk(project_root):
+            dirnames[:] = [d for d in dirnames if d not in skip_dirs and not d.startswith(".")]
+            for fn in filenames:
+                if not fn.endswith(".lean"):
+                    continue
+                fpath = Path(root_dir) / fn
+                try:
+                    for line in fpath.read_text(encoding="utf-8", errors="replace").splitlines():
+                        m = ns_re.match(line)
+                        if m:
+                            top = m.group(1)
+                            if top not in _MATHLIB_COLLISION_ROOTS:
+                                project_ns.add(top)
+                except OSError:
+                    continue
         ch = challenge_file or (project_root / "Challenge.lean")
     else:
         ch = challenge_file
@@ -315,8 +344,9 @@ def classify_target_scope(
     decl_name: str,
     challenge_ids: set[str] | None = None,
     project_namespaces: set[str] | None = None,
+    project_scope: str = "gln",
 ) -> str:
-    """Classify a declaration into 'challenge' | 'gln' | 'mathlib' | 'lean_core'."""
+    """Classify a declaration into 'challenge' | <project_scope> | 'mathlib' | 'lean_core'."""
     if challenge_ids and decl_name in challenge_ids:
         return "challenge"
     top = decl_name.split(".")[0]
@@ -324,9 +354,11 @@ def classify_target_scope(
         return "mathlib"
     if top in LEAN_CORE_ROOTS:
         return "lean_core"
-    ns_set = project_namespaces if project_namespaces else GLN_KNOWN_TOP_MODULES
+    if top in _MATHLIB_COLLISION_ROOTS:
+        return "mathlib"
+    ns_set = project_namespaces if project_namespaces is not None else GLN_KNOWN_TOP_MODULES
     if top in ns_set:
-        return "gln"
+        return project_scope
     return "mathlib"
 
 
@@ -416,8 +448,9 @@ def pass1_build_flat_dag(
     max_uncompressed_bytes: int = 0,
     chunk_mb: int = 16,
     ie_flush_nodes: int = 2_000_000,
+    allowed_axioms: frozenset[str] = ALLOWED_AXIOMS,
 ) -> dict[str, Any]:
-    """Pass 1: Stream zst -> verify SHA-256 -> write 9-byte/node ie arrays + decls_meta.parquet."""
+    """Pass 1: Stream zst or plain ndjson -> verify SHA-256 -> write 9-byte/node ie arrays + decls_meta.parquet."""
     t0 = time.perf_counter()
     if not zst_path.exists():
         raise FileNotFoundError(f"Stage 2 archive not found: {zst_path}")
@@ -537,19 +570,24 @@ def pass1_build_flat_dag(
 
     try:
         with zst_path.open("rb") as fh:
-            dctx = zstd.ZstdDecompressor()
-            dobj = dctx.decompressobj()
+            magic = fh.read(4)
+            fh.seek(0)
+            is_zst = zst_path.suffix.lower() == ".zst" or magic == b"\x28\xb5\x2f\xfd"
+            dctx = zstd.ZstdDecompressor() if is_zst else None
+            dobj = dctx.decompressobj() if dctx is not None else None
             tail = b""
             eof_reached = False
             while True:
                 raw_chunk = fh.read(read_size)
                 if not raw_chunk:
-                    if not dobj.eof:
+                    if dobj is not None and not dobj.eof:
                         raise zstd.ZstdError("Truncated zstd stream: unexpected EOF before end of frame")
                     eof_reached = True
                     if not tail or max_uncompressed_bytes > 0:
                         break
                     chunks = [b""]
+                elif dobj is None:
+                    chunks = [raw_chunk]
                 else:
                     chunks = []
                     buf_in = raw_chunk
@@ -752,7 +790,7 @@ def pass1_build_flat_dag(
         "declarations_extracted": len(decl_rows),
         "counts_by_kind": counts_by_kind,
         "axioms_in_export": sorted(axioms_in_export),
-        "axioms_strictly_allowed": axioms_in_export.issubset(ALLOWED_AXIOMS),
+        "axioms_strictly_allowed": axioms_in_export.issubset(allowed_axioms),
         "unsafe_or_partial_count": len(unsafe_or_partial_decls),
         "compressed_sha256": compressed_sha256,
         "compressed_sha256_verified": compressed_sha_ok,
@@ -837,19 +875,19 @@ def _collect_reachable_const_nids(
 
 
 def _resolve_decl_chunk_worker(
-    args: tuple[str, str, int, list[str], list[str], list[str], list[str], list[list[str]], list[list[int]], list[list[int]], list[str]],
+    args: tuple[Any, ...],
 ) -> dict[str, Any]:
     """Worker process mapping shared read-only OS mmap arrays and resolving one declaration batch."""
     (
         dag_dir_str, parquet_dir_str, part_idx,
         decl_ids, kinds, safeties, hints_list,
         root_roles_list, root_ies_list, extra_nids_list,
-        challenge_ids_list, project_ns_list,
+        challenge_ids_list, project_ns_list, project_scope,
     ) = args
     dag_dir = Path(dag_dir_str)
     parquet_dir = Path(parquet_dir_str)
     challenge_ids = set(challenge_ids_list)
-    project_ns = set(project_ns_list) if project_ns_list else None
+    project_ns = set(project_ns_list) if project_ns_list is not None else None
 
     names = CompactNameTable.load(dag_dir)
 
@@ -926,7 +964,7 @@ def _resolve_decl_chunk_worker(
                     cname = names.resolve(cnid)
                     if not cname or cname == did:
                         continue
-                    scope = classify_target_scope(cname, challenge_ids, project_ns)
+                    scope = classify_target_scope(cname, challenge_ids, project_ns, project_scope=project_scope)
                     edge_out.append({
                         "src_decl_id": did,
                         "dst_decl_id": cname,
@@ -983,6 +1021,9 @@ def pass2_resolve_mmap_dag(
     project_root: Path | None = None,
     challenge_file: Path | None = None,
     decl_list_file: Path | None = None,
+    comparator_json_files: list[Path] | None = None,
+    extra_project_namespaces: set[str] | None = None,
+    project_scope: str | None = None,
 ) -> dict[str, Any]:
     """Pass 2: Resolve exact type/value/ctor/rec constant dependencies from flat mmap ie arrays."""
     t0 = time.perf_counter()
@@ -994,13 +1035,40 @@ def pass2_resolve_mmap_dag(
         for old in d.glob("*.parquet"):
             old.unlink()
 
-    discovered_ns, _ = discover_project_namespaces(project_root=project_root, challenge_file=challenge_file)
-    project_ns_list = sorted(discovered_ns | set(GLN_KNOWN_TOP_MODULES)) if discovered_ns else []
-
-    # Load exact declaration IDs from --decl-list (preferred) and/or existing DuckDB Stage 1
+    # Load exact declaration IDs from --comparator-json / --decl-list and/or existing DuckDB Stage 1
     challenge_id_set: set[str] = set()
+    inferred_ns: set[str] = set(extra_project_namespaces or set())
+    if comparator_json_files:
+        from lean4export_dag.cleanroom import load_comparator_manifests
+        cm = load_comparator_manifests(comparator_json_files)
+        challenge_id_set |= set(cm["all_roots"])
+        for root_id in cm["all_roots"]:
+            if "." in root_id:
+                inferred_ns.add(root_id.split(".", 1)[0])
+        for meta_item in cm["manifests"]:
+            for key in ("challenge_module", "solution_module"):
+                mod = meta_item.get(key)
+                if isinstance(mod, str) and mod:
+                    inferred_ns.add(mod.split(".", 1)[0])
     if decl_list_file is not None:
         challenge_id_set |= load_decl_list(decl_list_file)
+
+    has_explicit_project = any(
+        x is not None and bool(x)
+        for x in (project_root, challenge_file, comparator_json_files, extra_project_namespaces)
+    )
+    discovered_ns, _ = discover_project_namespaces(
+        project_root=project_root,
+        challenge_file=challenge_file,
+        extra_namespaces=inferred_ns if inferred_ns else None,
+    )
+    if has_explicit_project:
+        project_ns_list: list[str] | None = sorted(discovered_ns)
+        effective_scope = project_scope or ("project" if comparator_json_files else "gln")
+    else:
+        project_ns_list = None
+        effective_scope = project_scope or "gln"
+
     if db_path.exists():
         c = duckdb.connect(str(db_path), read_only=True)
         try:
@@ -1031,7 +1099,7 @@ def pass2_resolve_mmap_dag(
             str(dag_dir), str(parquet_dir), part_idx,
             col_d[start:end], col_k[start:end], col_s[start:end], col_h[start:end],
             col_rr[start:end], col_ri[start:end], col_ex[start:end],
-            challenge_ids, project_ns_list,
+            challenge_ids, project_ns_list, effective_scope,
         ))
         part_idx += 1
 
@@ -1228,6 +1296,7 @@ def compute_graph_only_axioms(
     conn: duckdb.DuckDBPyConnection,
     decl_id: str,
     max_depth: int = 64,
+    allowed_axioms: frozenset[str] = ALLOWED_AXIOMS,
 ) -> dict[str, Any]:
     """Compute TRUE transitive axiom set strictly via Stage 2 `dep_edges` graph traversal (fail-closed)."""
     t0 = time.perf_counter()
@@ -1269,7 +1338,7 @@ def compute_graph_only_axioms(
     strictly_allowed = (
         len(missing_deps) == 0
         and len(unsafe_or_partial) == 0
-        and set(axioms).issubset(ALLOWED_AXIOMS)
+        and set(axioms).issubset(allowed_axioms)
     )
     if missing_deps:
         status = "incomplete"
@@ -1296,13 +1365,21 @@ def compute_statement_cone_checked(
     max_depth: int = 64,
     limit: int = 5000,
 ) -> dict[str, Any]:
-    """Follow `type` edges out of theorems and `type`/`value`/`inductive_type`/`ctor` through defs, reporting truncation."""
+    """Follow `type` edges out of theorems and `type`/`value`/`inductive_type`/`ctor` through defs, reporting truncation and unfiltered `_simp_` leaks."""
     exists = conn.execute("SELECT 1 FROM declarations WHERE decl_id = ? LIMIT 1;", [decl_id]).fetchone()
     if exists is None:
-        return {"decl_id": decl_id, "found": False, "nodes": [], "count": 0, "truncated": False, "error": "declaration_not_found"}
+        return {
+            "decl_id": decl_id,
+            "found": False,
+            "nodes": [],
+            "count": 0,
+            "raw_count": 0,
+            "unfiltered_simp_leaks": 0,
+            "truncated": False,
+            "error": "declaration_not_found",
+        }
 
-    limit_clause = f"LIMIT {int(limit) + 1}" if limit and limit > 0 else ""
-    sql = f"""
+    cte_sql = """
         WITH RECURSIVE stmt(decl_id, hop) AS (
             SELECT ?, 0
             UNION
@@ -1318,11 +1395,26 @@ def compute_statement_cone_checked(
                   OR (ds.kind IN ('def', 'inductive', 'ctor', 'opaque', 'axiom', 'quot')
                       AND e.edge_role IN ('type', 'value', 'inductive_type', 'ctor', 'quot'))
               )
-              AND e.target_scope IN ('challenge', 'gln')
+              AND e.target_scope IN ('challenge', 'project', 'gln')
         ),
         dedup AS (
             SELECT decl_id, MIN(hop) AS min_hop FROM stmt GROUP BY decl_id
         )
+    """
+    raw_stats = conn.execute(
+        cte_sql + """
+        SELECT
+            COUNT(DISTINCT dedup.decl_id) AS raw_count,
+            COUNT(DISTINCT CASE WHEN dedup.decl_id LIKE '%\\_simp\\_%' ESCAPE '\\' THEN dedup.decl_id END) AS unfiltered_simp_leaks
+        FROM dedup;
+        """,
+        [decl_id, max_depth],
+    ).fetchone()
+    raw_count = int(raw_stats[0] or 0)
+    unfiltered_simp_leaks = int(raw_stats[1] or 0)
+
+    limit_clause = f"LIMIT {int(limit) + 1}" if limit and limit > 0 else ""
+    sql = cte_sql + f"""
         SELECT d.decl_id, dedup.min_hop, d.wing_folder, d.kind, d.is_compiler_generated
         FROM dedup
         JOIN declarations d ON d.decl_id = dedup.decl_id
@@ -1335,7 +1427,15 @@ def compute_statement_cone_checked(
     if truncated:
         rows = rows[:limit]
     nodes = [{"decl_id": r[0], "hop": r[1], "wing_folder": r[2], "kind": r[3]} for r in rows]
-    return {"decl_id": decl_id, "found": True, "nodes": nodes, "count": len(nodes), "truncated": truncated}
+    return {
+        "decl_id": decl_id,
+        "found": True,
+        "nodes": nodes,
+        "count": len(nodes),
+        "raw_count": raw_count,
+        "unfiltered_simp_leaks": unfiltered_simp_leaks,
+        "truncated": truncated,
+    }
 
 
 def compute_statement_cone(
@@ -1352,6 +1452,7 @@ def compute_stage1_vs_stage2_cone_diff(
     db_path: Path = DEFAULT_DB_PATH,
     baseline_path: Path = REPO_ROOT / "warehouse" / "stage1_cone_baseline.json",
     targets: tuple[str, ...] = ("Results.grandRiemann", "Results.shtukas_definition"),
+    allowed_axioms: frozenset[str] = ALLOWED_AXIOMS,
 ) -> dict[str, Any]:
     """Compare Stage 1 baseline cones vs. lossless Stage 2 statement cones + graph-only axioms."""
     baseline = json.loads(baseline_path.read_text(encoding="utf-8")) if baseline_path.exists() else {}
@@ -1363,11 +1464,10 @@ def compute_stage1_vs_stage2_cone_diff(
             cone_res = compute_statement_cone_checked(conn, target, max_depth=64, limit=5000)
             stmt_nodes = cone_res["nodes"]
             stmt_ms = round((time.perf_counter() - t0) * 1000, 1)
-            ax_info = compute_graph_only_axioms(conn, target)
+            ax_info = compute_graph_only_axioms(conn, target, allowed_axioms=allowed_axioms)
 
             s2_ids = [n["decl_id"] for n in stmt_nodes]
             s2_wings = sorted({n["wing_folder"] for n in stmt_nodes})
-            simp_leaks = [d for d in s2_ids if "._simp_" in d or "._proof_" in d or "._match_" in d]
 
             b = baseline.get(target, {})
             s1_set = set(b.get("cone_ids", []))
@@ -1380,11 +1480,12 @@ def compute_stage1_vs_stage2_cone_diff(
                 },
                 "stage2_statement_cone": {
                     "found": cone_res["found"],
+                    "raw_cone_count": cone_res["raw_count"],
                     "cone_count": len(s2_set),
                     "truncated": cone_res["truncated"],
                     "cone_ms": stmt_ms,
                     "wings": s2_wings,
-                    "simp_or_proof_leaks": len(simp_leaks),
+                    "unfiltered_simp_leaks": cone_res["unfiltered_simp_leaks"],
                 },
                 "stage2_graph_axioms": ax_info,
                 "diff": {
@@ -1403,7 +1504,7 @@ def compute_stage1_vs_stage2_cone_diff(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Lossless 9-byte/node lean4export 3.1.0 DAG extractor.")
-    parser.add_argument("--zst-path", type=Path, default=DEFAULT_LEDGER_DIR / "Results-solution.ndjson.zst")
+    parser.add_argument("--zst-path", type=Path, default=DEFAULT_LEDGER_DIR / "Results-solution.ndjson.zst", help="Input .ndjson.zst or plain .ndjson file.")
     parser.add_argument("--dag-dir", type=Path, default=DEFAULT_DAG_DIR)
     parser.add_argument("--db-path", type=Path, default=DEFAULT_DB_PATH)
     parser.add_argument("--parquet-dir", type=Path, default=DEFAULT_PARQUET_DIR)
@@ -1414,11 +1515,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--project-root", type=Path, default=None, help="Lean project root to discover project namespaces dynamically.")
     parser.add_argument("--challenge-file", type=Path, default=None, help="Optional Challenge.lean file to include in namespace discovery.")
     parser.add_argument("--decl-list", type=Path, default=None, help="Exact declaration-ID allowlist (.txt or JSON list) for target_scope='challenge'.")
+    parser.add_argument("--comparator-json", type=Path, action="append", default=[], help="Lean 4 comparator manifest JSON (repeatable; auto-loads roots, permitted_axioms, and targets).")
+    parser.add_argument("--project-namespaces", type=str, default="", help="Optional comma-separated top-level project namespaces.")
+    parser.add_argument("--project-scope", type=str, default=None, help="Target scope label for project declarations (default: 'project' with --comparator-json, else 'gln').")
     parser.add_argument("--targets", nargs="*", default=None, help="Specific theorem declaration IDs to verify; fails if any target is missing or uses disallowed axioms.")
     parser.add_argument("--expected-sha256", type=str, default=None, help="Optional expected uncompressed SHA-256 hex digest.")
     parser.add_argument("--skip-pass1", action="store_true")
     parser.add_argument("--skip-duckdb", action="store_true")
     args = parser.parse_args(argv)
+
+    comparator_meta = None
+    effective_allowed_axioms = ALLOWED_AXIOMS
+    effective_targets = list(args.targets) if args.targets is not None else None
+    if args.comparator_json:
+        from lean4export_dag.cleanroom import load_comparator_manifests
+        comparator_meta = load_comparator_manifests(args.comparator_json)
+        effective_allowed_axioms = frozenset(comparator_meta["permitted_axioms"])
+        if effective_targets is None:
+            effective_targets = list(comparator_meta["theorem_names"])
+
+    extra_ns = {s.strip() for s in args.project_namespaces.split(",") if s.strip()} if args.project_namespaces else None
 
     p1_report = None
     if not args.skip_pass1:
@@ -1429,6 +1545,7 @@ def main(argv: list[str] | None = None) -> int:
             max_uncompressed_bytes=args.max_uncompressed_mb * 1024 * 1024 if args.max_uncompressed_mb > 0 else 0,
             expected_uncompressed_sha256=args.expected_sha256 or "",
             expected_compressed_sha256="",
+            allowed_axioms=effective_allowed_axioms,
         )
 
     p2_report = pass2_resolve_mmap_dag(
@@ -1439,6 +1556,9 @@ def main(argv: list[str] | None = None) -> int:
         project_root=args.project_root,
         challenge_file=args.challenge_file,
         decl_list_file=args.decl_list,
+        comparator_json_files=args.comparator_json or None,
+        extra_project_namespaces=extra_ns,
+        project_scope=args.project_scope,
     )
 
     duck_report = None
@@ -1449,12 +1569,13 @@ def main(argv: list[str] | None = None) -> int:
             db_path=args.db_path,
             parquet_dir=args.parquet_dir,
         )
-        if args.targets:
+        if effective_targets:
             cone_diff = compute_stage1_vs_stage2_cone_diff(
                 db_path=args.db_path,
-                targets=tuple(args.targets),
+                targets=tuple(effective_targets),
+                allowed_axioms=effective_allowed_axioms,
             )
-            statuses = [cone_diff[t]["stage2_graph_axioms"]["status"] for t in args.targets]
+            statuses = [cone_diff[t]["stage2_graph_axioms"]["status"] for t in effective_targets]
             if any(s == "failed" for s in statuses):
                 target_check_status = "failed"
             elif any(s == "incomplete" for s in statuses):
@@ -1483,6 +1604,8 @@ def main(argv: list[str] | None = None) -> int:
         "overall_status": overall_status,
         "target_check_status": target_check_status,
         "whole_file_axioms_ok": whole_file_ok,
+        "comparator_manifests": comparator_meta["manifests"] if comparator_meta else None,
+        "allowed_axioms": sorted(effective_allowed_axioms),
         "pass1_flat_dag": p1_report,
         "pass2_mmap_dfs": p2_report,
         "duckdb_load": duck_report,

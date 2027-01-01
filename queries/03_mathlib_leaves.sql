@@ -15,7 +15,7 @@ WITH RECURSIVE walk(decl_id, hop) AS (
       ON e.src_decl_id = w.decl_id
      AND e.edge_source = 'stage2_kernel_ndjson'
     WHERE w.hop < 64
-      AND e.target_scope IN ('challenge', 'gln')
+      AND e.target_scope IN ('challenge', 'project', 'gln')
       AND (
           (ds.kind = 'theorem' AND e.edge_role = 'type')
           OR ds.kind IN ('def', 'inductive', 'ctor', 'opaque', 'axiom', 'quot')

@@ -106,7 +106,7 @@ def verify_csv_archive(archive_path: pathlib.Path, extra_patterns: list[re.Patte
                 print(f"FAIL [{archive_path.name}]: Contradictory target_scope for {dst}: {seen_edge_scopes[dst]} vs {scope}")
                 sys.exit(1)
             seen_edge_scopes[dst] = scope
-            if scope in ("challenge", "gln"):
+            if scope in ("challenge", "project", "gln"):
                 for pref in protected_library_prefixes:
                     if dst == pref or dst.startswith(pref + "."):
                         print(f"FAIL [{archive_path.name}]: Library symbol {dst} misclassified as {scope} on line {line_idx}")

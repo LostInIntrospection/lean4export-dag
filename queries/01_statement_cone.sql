@@ -14,7 +14,7 @@ WITH RECURSIVE cone(decl_id, depth) AS (
       ON e.src_decl_id = c.decl_id
      AND e.edge_source = 'stage2_kernel_ndjson'
     WHERE c.depth < 64
-      AND e.target_scope IN ('challenge', 'gln')
+      AND e.target_scope IN ('challenge', 'project', 'gln')
       AND (
           (ds.kind = 'theorem' AND e.edge_role = 'type')
           OR ds.kind IN ('def', 'inductive', 'ctor', 'opaque', 'axiom', 'quot')
