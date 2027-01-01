@@ -34,12 +34,17 @@ FORBIDDEN_DATA_PATTERNS: list[re.Pattern[bytes]] = [
     re.compile(rb"\.py\b"),                               # Local script filenames
 ]
 
+ALWAYS_PROTECTED_PREFIXES: tuple[str, ...] = (
+    "Classical.choice", "Quot.sound", "propext",
+    "Mathlib", "Init", "Std", "Lean", "Lake", "Batteries",
+)
+
 PROTECTED_LIBRARY_PREFIXES: tuple[str, ...] = (
     "Nat", "Int", "Rat", "Real", "Complex", "ENNReal", "NNReal", "EReal", "ZMod",
     "Classical.choice", "Quot.sound", "propext",
     "Max", "IsField", "multiplicity", "Rep",
-    "LinearMap", "ContinuousLinearMap", "LinearEquiv", "Metric", "PMF", "Measure",
-    "ProbabilityTheory", "Filter", "Submodule", "Module", "EuclideanSpace",
+    "Matrix", "LinearMap", "ContinuousLinearMap", "LinearEquiv", "Metric", "PMF",
+    "Measure", "MeasureTheory", "ProbabilityTheory", "Filter", "Submodule", "Module", "EuclideanSpace",
     "AlgebraicGeometry.Scheme", "AlgebraicGeometry.IsProper", "AlgebraicGeometry.IsAffine",
     "Mathlib", "Init", "Std", "Lean", "Lake", "Batteries",
 )
@@ -234,10 +239,13 @@ def verify_cleanroom_bundle(
             raise ValueError(f"FAIL [{txt_path.name}]: Found host filesystem path.")
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    scope_mode = str(manifest.get("scope_classification") or "namespace_heuristic")
+    enforced_prefixes = ALWAYS_PROTECTED_PREFIXES if scope_mode == "lean_olean_provenance" else PROTECTED_LIBRARY_PREFIXES
     actual_meta: dict[str, tuple[int, int, str]] = {}
     decl_ids_set: set[str] = set()
     edge_endpoints: list[tuple[str, str]] = []
     project_top_namespaces: set[str] = set()
+    reopened_library_namespaces: set[str] = set()
 
     for fname, expected in SCHEMA_ALLOWLIST.items():
         fpath = out_dir / fname
@@ -284,12 +292,17 @@ def verify_cleanroom_bundle(
                     )
                 seen_edge_scopes[dst] = scope
                 if scope in PROJECT_SCOPES:
-                    project_top_namespaces.add(dst.split(".", 1)[0])
-                    for pref in PROTECTED_LIBRARY_PREFIXES:
+                    top_ns = dst.split(".", 1)[0]
+                    project_top_namespaces.add(top_ns)
+                    for pref in enforced_prefixes:
                         if dst == pref or dst.startswith(pref + "."):
                             raise ValueError(
                                 f"FAIL [{fname}]: Library symbol {dst} misclassified as {scope} on line {line_idx}"
                             )
+                    if scope_mode == "lean_olean_provenance":
+                        for pref in PROTECTED_LIBRARY_PREFIXES:
+                            if dst == pref or dst.startswith(pref + "."):
+                                reopened_library_namespaces.add(top_ns)
 
         actual_meta[fname] = (row_count, len(raw_compressed), archive_sha)
 
@@ -338,7 +351,9 @@ def verify_cleanroom_bundle(
     return {
         "verified": True,
         "orphan_edges": 0,
+        "scope_classification": scope_mode,
         "project_top_namespaces": sorted(project_top_namespaces),
+        "reopened_library_namespaces": sorted(reopened_library_namespaces),
         "artifacts": {
             fn: {"row_count": rc, "compressed_bytes": cb, "sha256": sha}
             for fn, (rc, cb, sha) in actual_meta.items()
@@ -373,7 +388,15 @@ def export_cleanroom_bundle(
 
     out_dir.mkdir(parents=True, exist_ok=True)
     conn = duckdb.connect(str(db_path), read_only=True)
+    scope_mode = "namespace_heuristic"
+    custom_defs_in_lib_ns: list[str] = []
     try:
+        try:
+            row = conn.execute("SELECT value FROM warehouse_meta WHERE key = 'scope_classification';").fetchone()
+            if row and row[0]:
+                scope_mode = str(row[0])
+        except Exception:
+            pass
         # Check every seed root exists in Stage 2 declarations (fail-closed!)
         placeholders = ",".join(["?"] * len(seed_roots))
         present = {
@@ -488,6 +511,12 @@ def export_cleanroom_bundle(
 
         decl_archive = out_dir / "declarations_stmt.csv.zst"
         edge_archive = out_dir / "dep_edges_stmt.csv.zst"
+        if scope_mode == "lean_olean_provenance":
+            proj_dsts = {dst for _, dst, _, sc in stmt_edges if sc in PROJECT_SCOPES}
+            custom_defs_in_lib_ns = sorted(
+                d for d in proj_dsts
+                if any(d == pref or d.startswith(pref + ".") for pref in PROTECTED_LIBRARY_PREFIXES)
+            )
         decl_rows, decl_bytes, decl_sha = _write_lf_csv_zst(
             decl_archive, ["decl_id", "kind", "safety", "is_compiler_generated"], stmt_decls, level=zstd_level
         )
@@ -560,6 +589,9 @@ def export_cleanroom_bundle(
         "target_repository": repo_url,
         "commit_sha": commit_sha,
         "toolchain": toolchain,
+        "scope_classification": scope_mode,
+        "custom_defs_in_library_namespaces_count": len(custom_defs_in_lib_ns),
+        "custom_defs_in_library_namespaces": custom_defs_in_lib_ns,
         "comparator_manifests": manifest_info["manifests"],
         "root_count": len(seed_roots),
         "parity_checked_roots": len(parity_roots),

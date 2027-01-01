@@ -17,14 +17,14 @@ Standalone kernel checkers (such as Lean's paranoid kernel and `nanoda`) verify 
   - Records all 6 `lean4export` declaration kinds (`axiom`, `def`, `thm`, `opaque`, `quot`, `inductive.{types,ctors,recs}`) with exact root `ie` IDs, `safety`, and `hints`.
 - **Pass 2 (Shared read-only OS `mmap` iterative DFS):**
   - Walks each declaration's exact root `ie` IDs and emits **every** reachable `Expr.const.name` and `Expr.proj.typeName` (matching Lean's `getUsedConstantsAsSet`), tagged by `edge_role` (`type`, `value`, `inductive_type`, `ctor`, `rec_rule`, `quot`) and `target_scope` (`challenge`, `project`, `mathlib`, `lean_core`).
-  - Dynamically discovers project namespaces from `--comparator-json` / `--targets` / `--decl-list` with a hardened Mathlib/core root collision guard.
+  - Supports **exact `.olean` module-provenance classification (`--module-map` via `scripts/export_module_map.lean`)** so custom project definitions added inside reopened Mathlib/core namespaces (e.g. `namespace PMF`, `namespace Matrix`, `namespace LinearMap`) are unfolded as project code while Mathlib/Batteries extensions under `Nat.*`/`List.*` are separated cleanly from Lean toolchain sysroot (`lean_core`). Falls back to dynamic namespace discovery with a Mathlib collision guard when no compiled `.olean` environment is available.
 
 ## Verified Cross-Ecosystem Benchmarks
 
 | Repository / Export | Raw `lean4export` Size | Clean-Room Bundle | Compression | Root Parity | `sorryAx` / `unsafe` |
 |---|---:|---:|---:|---:|---:|
 | `constantterm/gln` (`Results-solution.ndjson.zst`, 29 headlines) | `99.74 GB` uncompressed (`1.71B` lines) | `~1.2 MB` | `~83,000×` | `29/29` (`100%`) | `0` / `0` |
-| `anthropics/formal-math/lattices@6bb031d7` (385 theorems, full Solution) | `4.0 GB` (`75.69M` lines) | `507.8 KB` | `~8,260×` | `385/385` (`100%`, bit-identical Challenge & Solution) | `0` / `0` |
+| `anthropics/formal-math/lattices@6bb031d7` (385 theorems, full Solution) | `4.0 GB` (`75.69M` lines) | `511.5 KB` (`5,970` decls, `111,120` edges) | `~8,200×` | `385/385` (`100%`, bit-identical Challenge & Solution) | `0` / `0` |
 | `openai/math@a2bbc6fd` (4 headline Challenges) | `444 MB` | `60.4 KB` | `~7,524×` | `7/7` (`100%`) | `0` / `0` |
 | `openai/math@a2bbc6fd` (3 `enable_nanoda=false` Solutions) | `684 MB` | `16.05 KB` | `~43,600×` | `6/6` (`100%`) | `0` / `0` |
 
@@ -36,13 +36,21 @@ uv pip install -e ".[dev]"
 uv run pytest -v
 ```
 
-### 1. Extract a `lean4export` DAG into DuckDB + Parquet
+### 1. (Recommended) Export Exact `.olean` Module Provenance & Extract DAG
 
-Works with both `.ndjson.zst` and plain `.ndjson`, and accepts one or more Lean 4 `comparator.json` manifests via `--comparator-json`:
+Because Lean 4 projects can reopen existing Mathlib/core namespaces (e.g., defining project helpers under `namespace PMF` or `namespace Matrix`), export the exact constant-to-module provenance map from the compiled Lean environment first (writes zero host paths):
+
+```bash
+lake env lean --run path/to/lean4export-dag/scripts/export_module_map.lean \
+  module_map.tsv RootModule1 RootModule2
+```
+
+Then extract the `lean4export` stream (`.ndjson.zst` or plain `.ndjson`) with `--module-map`:
 
 ```bash
 lean4export-dag extract \
   --zst-path path/to/export.ndjson.zst \
+  --module-map module_map.tsv \
   --comparator-json path/to/comparator.json \
   --db-path warehouse.duckdb \
   --parquet-dir warehouse_parquet \

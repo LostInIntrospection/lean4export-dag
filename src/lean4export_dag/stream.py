@@ -236,6 +236,47 @@ def load_decl_list(path: Path) -> set[str]:
     return {ln.strip() for ln in raw.splitlines() if ln.strip() and not ln.strip().startswith("#")}
 
 
+VALID_MODULE_SCOPES = frozenset({"project", "challenge", "gln", "mathlib", "lean_core"})
+
+
+def load_module_map(path: Path, project_scope: str = "project") -> dict[str, tuple[str, str]]:
+    """Load exact constant -> (scope, defining_module) provenance exported by scripts/export_module_map.lean."""
+    if not path.exists():
+        raise FileNotFoundError(f"Module provenance map file not found: {path}")
+    out: dict[str, tuple[str, str]] = {}
+    if path.suffix.lower() == ".json":
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(obj, dict):
+            raise ValueError(f"JSON module map must be an object mapping decl_id -> {{scope, module}}: {path}")
+        for did, meta in obj.items():
+            raw_scope = str(meta.get("scope", "")).strip()
+            mod_name = str(meta.get("module", "")).strip() or "_unknown"
+            if raw_scope not in VALID_MODULE_SCOPES:
+                raise ValueError(f"Invalid scope {raw_scope!r} for {did} in {path}")
+            norm_scope = project_scope if raw_scope == "project" else raw_scope
+            out[str(did).strip()] = (norm_scope, mod_name)
+        return out
+
+    with path.open("r", encoding="utf-8") as fh:
+        for line_no, line in enumerate(fh, start=1):
+            ln = line.rstrip("\r\n")
+            if not ln or ln.startswith("#"):
+                continue
+            if line_no == 1 and ln.startswith("decl_id\t"):
+                continue
+            parts = ln.split("\t")
+            if len(parts) < 2:
+                raise ValueError(f"Malformed TSV line {line_no} in {path}: {ln!r}")
+            did = parts[0].strip()
+            raw_scope = parts[1].strip()
+            mod_name = parts[2].strip() if len(parts) >= 3 and parts[2].strip() else did.split(".", 1)[0]
+            if raw_scope not in VALID_MODULE_SCOPES:
+                raise ValueError(f"Invalid scope {raw_scope!r} on line {line_no} in {path}")
+            norm_scope = project_scope if raw_scope == "project" else raw_scope
+            out[did] = (norm_scope, mod_name)
+    return out
+
+
 def discover_project_namespaces(
     project_root: Path | None = None,
     challenge_file: Path | None = None,
@@ -925,11 +966,13 @@ def _resolve_decl_chunk_worker(
         decl_ids, kinds, safeties, hints_list,
         root_roles_list, root_ies_list, extra_nids_list,
         challenge_ids_list, project_ns_list, project_scope,
+        module_map_str,
     ) = args
     dag_dir = Path(dag_dir_str)
     parquet_dir = Path(parquet_dir_str)
     challenge_ids = set(challenge_ids_list)
     project_ns = set(project_ns_list) if project_ns_list is not None else None
+    mod_map = load_module_map(Path(module_map_str), project_scope=project_scope) if module_map_str else None
 
     names = CompactNameTable.load(dag_dir)
 
@@ -965,9 +1008,18 @@ def _resolve_decl_chunk_worker(
             ies = root_ies_list[i]
             extra_nids = extra_nids_list[i]
 
-            top_mod = did.split(".")[0]
-            src_file = f"{top_mod}.lean"
-            wing = map_path_to_wing(src_file, did)
+            if mod_map is not None and did in mod_map:
+                d_scope, def_mod = mod_map[did]
+                top_mod = def_mod
+                wing = def_mod.split(".")[0] if def_mod else map_path_to_wing("", did)
+                if d_scope in ("project", "challenge", "gln") and def_mod and def_mod != "_kernel":
+                    src_file = f"{def_mod.replace('.', '/')}.lean"
+                else:
+                    src_file = f"{wing}.lean"
+            else:
+                top_mod = did.split(".")[0]
+                src_file = f"{top_mod}.lean"
+                wing = map_path_to_wing(src_file, did)
             is_comp = is_compiler_generated_name(did, src_file)
 
             decl_out.append({
@@ -1006,7 +1058,10 @@ def _resolve_decl_chunk_worker(
                     cname = names.resolve(cnid)
                     if not cname or cname == did:
                         continue
-                    scope = classify_target_scope(cname, challenge_ids, project_ns, project_scope=project_scope)
+                    if mod_map is not None and cname in mod_map:
+                        scope = mod_map[cname][0]
+                    else:
+                        scope = classify_target_scope(cname, challenge_ids, project_ns, project_scope=project_scope)
                     edge_out.append({
                         "src_decl_id": did,
                         "dst_decl_id": cname,
@@ -1066,6 +1121,7 @@ def pass2_resolve_mmap_dag(
     comparator_json_files: list[Path] | None = None,
     extra_project_namespaces: set[str] | None = None,
     project_scope: str | None = None,
+    module_map_file: Path | None = None,
 ) -> dict[str, Any]:
     """Pass 2: Resolve exact type/value/ctor/rec constant dependencies from flat mmap ie arrays."""
     t0 = time.perf_counter()
@@ -1097,8 +1153,10 @@ def pass2_resolve_mmap_dag(
 
     has_explicit_project = any(
         x is not None and bool(x)
-        for x in (project_root, challenge_file, comparator_json_files, extra_project_namespaces)
+        for x in (project_root, challenge_file, comparator_json_files, extra_project_namespaces, module_map_file)
     )
+    if module_map_file is not None and not module_map_file.exists():
+        raise FileNotFoundError(f"Module provenance map file not found: {module_map_file}")
     discovered_ns, _ = discover_project_namespaces(
         project_root=project_root,
         challenge_file=challenge_file,
@@ -1106,7 +1164,7 @@ def pass2_resolve_mmap_dag(
     )
     if has_explicit_project:
         project_ns_list: list[str] | None = sorted(discovered_ns)
-        effective_scope = project_scope or ("project" if comparator_json_files else "gln")
+        effective_scope = project_scope or ("project" if (comparator_json_files or module_map_file) else "gln")
     else:
         project_ns_list = None
         effective_scope = project_scope or "gln"
@@ -1133,6 +1191,7 @@ def pass2_resolve_mmap_dag(
     col_ri = meta.column("root_ies").to_pylist()
     col_ex = meta.column("extra_const_nids").to_pylist()
 
+    module_map_str = str(module_map_file) if module_map_file is not None else None
     tasks = []
     part_idx = 0
     for start in range(0, n_rows, batch_size):
@@ -1142,6 +1201,7 @@ def pass2_resolve_mmap_dag(
             col_d[start:end], col_k[start:end], col_s[start:end], col_h[start:end],
             col_rr[start:end], col_ri[start:end], col_ex[start:end],
             challenge_ids, project_ns_list, effective_scope,
+            module_map_str,
         ))
         part_idx += 1
 
@@ -1204,6 +1264,7 @@ def load_stage2_parquet_into_duckdb(
     db_path: Path = DEFAULT_DB_PATH,
     parquet_dir: Path = DEFAULT_PARQUET_DIR,
     init_tcb_tables: bool = False,
+    scope_classification: str = "namespace_heuristic",
 ) -> dict[str, Any]:
     """Load lossless Stage 2 Parquet into DuckDB with NO hardcoded global axiom stamping (spec)."""
     t0 = time.perf_counter()
@@ -1218,6 +1279,12 @@ def load_stage2_parquet_into_duckdb(
         _ensure_stage2_columns(conn)
         if init_tcb_tables:
             init_tcb_schema(conn)
+        conn.execute("CREATE TABLE IF NOT EXISTS warehouse_meta (key VARCHAR PRIMARY KEY, value VARCHAR);")
+        conn.execute(
+            "INSERT INTO warehouse_meta (key, value) VALUES ('scope_classification', ?) "
+            "ON CONFLICT (key) DO UPDATE SET value = excluded.value;",
+            [scope_classification],
+        )
 
         # Upsert declarations with EMPTY axiom_set for non-axioms (spec: graph traversal ONLY!)
         conn.execute(f"""
@@ -1673,6 +1740,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--project-root", type=Path, default=None, help="Lean project root to discover project namespaces dynamically.")
     parser.add_argument("--challenge-file", type=Path, default=None, help="Optional Challenge.lean file to include in namespace discovery.")
     parser.add_argument("--decl-list", type=Path, default=None, help="Exact declaration-ID allowlist (.txt or JSON list) for target_scope='challenge'.")
+    parser.add_argument("--module-map", type=Path, default=None, help="Exact TSV/JSON constant->(scope,defining_module) provenance map from scripts/export_module_map.lean.")
     parser.add_argument("--comparator-json", type=Path, action="append", default=[], help="Lean 4 comparator manifest JSON (repeatable; auto-loads roots, permitted_axioms, and targets).")
     parser.add_argument("--project-namespaces", type=str, default="", help="Optional comma-separated top-level project namespaces.")
     parser.add_argument("--project-scope", type=str, default=None, help="Target scope label for project declarations (default: 'project' with --comparator-json, else 'gln').")
@@ -1718,16 +1786,19 @@ def main(argv: list[str] | None = None) -> int:
         comparator_json_files=args.comparator_json or None,
         extra_project_namespaces=extra_ns,
         project_scope=args.project_scope,
+        module_map_file=args.module_map,
     )
 
     duck_report = None
     cone_diff = None
     target_check_status = "not_checked"
+    scope_mode = "lean_olean_provenance" if args.module_map is not None else "namespace_heuristic"
     if not args.skip_duckdb and args.max_uncompressed_mb == 0:
         duck_report = load_stage2_parquet_into_duckdb(
             db_path=args.db_path,
             parquet_dir=args.parquet_dir,
             init_tcb_tables=args.init_tcb_tables,
+            scope_classification=scope_mode,
         )
         if effective_targets:
             cone_diff = compute_stage1_vs_stage2_cone_diff(
