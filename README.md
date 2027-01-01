@@ -1,59 +1,80 @@
 # lean4export-dag
 
-Lossless, bounded-RAM streaming extractor for **Lean 4 `lean4export 3.1.0` `.ndjson.zst`** kernel exports into partitioned Zstd Parquet and DuckDB, with **graph-only transitive axiom verification** and `edge_role` / `target_scope` separation.
+Lossless, bounded-RAM streaming extractor, universal clean-room statement-layer compressor, and Trust-Computing-Base (TCB) SQL auditor for **Lean 4 `lean4export 3.1.0`** (`.ndjson.zst` and plain `.ndjson`) kernel exports.
 
 ## Why Use `lean4export-dag`?
-Standalone kernel checkers (such as Lean's paranoid kernel and `nanoda`) verify that proofs typecheck, **not** whether the theorem statements in a 37,779-line `Challenge.lean` mean what their names suggest. `lean4export-dag` converts massive `lean4export 3.1.0` `.ndjson.zst` exports (e.g. `constantterm/gln`'s `Results-solution.ndjson.zst` at **12.19 GB compressed / 99.74 GB uncompressed / 1.71 billion lines**) into a queryable DuckDB/Parquet dependency graph so reviewers can trace **every definition a theorem statement depends on** (`compute_statement_cone`), as well as compute graph-only transitive axioms (`compute_graph_only_axioms`).
+Standalone kernel checkers (such as Lean's paranoid kernel and `nanoda`) verify that proofs typecheck, **not** whether the theorem statements in a large Lean formalization mean what their names suggest, nor whether a verified software implementation hides `native_decide` / `bv_decide` compiler-trust axioms or unverified FFI/hardware boundaries.
 
-Pass `--decl-list <decls.txt>` (a newline-delimited list of exact project/challenge declaration IDs extracted from Lean—note that `comparator.json` only lists theorem names and omits definitions) and optionally `--project-root <path-to-lean-repo>`. Use a fresh DuckDB file when upgrading from earlier builds.
+`lean4export-dag` converts massive `lean4export 3.1.0` kernel exports (from hundreds of megabytes up to **100 GB / 1.71 billion lines**) into a queryable DuckDB/Parquet dependency graph and deterministic, verifiable **clean-room statement-layer bundles** (typically **3,000×–83,000× smaller** than the raw proof export) so reviewers can audit:
+- **Exact statement cones (`compute_statement_cone`):** every project definition, type, and constructor a theorem statement depends on (type-only from theorems, type+value through defs, zero proof-term noise, zero `_simp_*` leaks).
+- **Graph-only transitive axioms (`compute_graph_only_axioms`):** computed strictly by walking `dep_edges` to `kind = 'axiom'` leaves (catching `sorryAx`, custom axioms, and Lean 4.31+ `_native.{native_decide,bv_decide,decide}` compiler-trust axioms).
+- **Clean-room statement-layer bundles (`cleanroom` / `verify-cleanroom`):** deterministic Zstd-compressed CSV subgraphs (`declarations_stmt.csv.zst`, `dep_edges_stmt.csv.zst`), `MANIFEST.json`, and `SHA256SUMS` with 100% statement-cone parity verification and fail-closed path/sanitization checks.
+- **Verification-Facade & TCB Governance (`--init-tcb-tables` + Recipes `09–11`):** optional DuckDB tables (`tcb_manifest`, `entrypoint_map`, `audit_verdicts`) for auditing production Lean / Aeneas / FFI verification surfaces.
 
-`lean4export-dag` uses a two-pass flat binary representation (**9 bytes per `ie` node**):
-- **Pass 1 (Single-pass zstd stream + on-the-fly SHA-256):**
+## Architecture (9 Bytes per `ie` Node)
+- **Pass 1 (Single-pass `.ndjson.zst` or `.ndjson` stream + on-the-fly SHA-256):**
   - Stores every `ie` node across `ie_tag.bin` (`u8`), `ie_a.bin` (`u32`), `ie_b.bin` (`u32`), plus `let_overflow.bin` (`2 x u32` for `letE`).
   - Records all 6 `lean4export` declaration kinds (`axiom`, `def`, `thm`, `opaque`, `quot`, `inductive.{types,ctors,recs}`) with exact root `ie` IDs, `safety`, and `hints`.
 - **Pass 2 (Shared read-only OS `mmap` iterative DFS):**
-  - Walks each declaration's exact root `ie` IDs and emits **every** reachable `Expr.const.name` and `Expr.proj.typeName` (matching Lean's `getUsedConstantsAsSet`), tagged by `edge_role` (`type`, `value`, `inductive_type`, `ctor`, `rec_rule`, `quot`) and `target_scope` (`challenge`, `gln`, `mathlib`, `lean_core`).
-- **Graph-Only Transitive Axiom Verification:**
-  - Computes each declaration's transitive axiom footprint strictly by walking `dep_edges` until reaching `kind = 'axiom'` leaves (no hardcoded global axiom stamping).
+  - Walks each declaration's exact root `ie` IDs and emits **every** reachable `Expr.const.name` and `Expr.proj.typeName` (matching Lean's `getUsedConstantsAsSet`), tagged by `edge_role` (`type`, `value`, `inductive_type`, `ctor`, `rec_rule`, `quot`) and `target_scope` (`challenge`, `project`, `mathlib`, `lean_core`).
+  - Dynamically discovers project namespaces from `--comparator-json` / `--targets` / `--decl-list` with a hardened Mathlib/core root collision guard.
 
-## Verified Benchmark (`constantterm/gln` `Results-solution.ndjson.zst`)
+## Verified Cross-Ecosystem Benchmarks
 
-| Metric | Measured Result |
-|---|---|
-| Input archive | `12,186,304,173 B` compressed / `99,741,333,546 B` uncompressed (`1,714,615,667` lines) |
-| Pass 1 (`ie` nodes / names / decls) | `1,691,763,039` `ie` nodes (`0` non-monotonic), `20,514,151` names, `2,375,809` decls |
-| Pass 1 peak RSS & throughput | **`3.64 GB` RAM**, `70.3 MB/s` (`1,353s`), `14.45 GB` flat DAG on disk |
-| Pass 2 (`mmap` DFS, 4 workers) | **`246,216,165` kernel edges*** (`0` lookup misses, `8.24 GB` max worker RSS, `509s`) |
-| DuckDB load peak RSS | **`16.44 GB` RAM** (`316s`) |
-| `unsafe` / `partial` declarations | `0` |
-
-*\*Benchmark measured prior to adding `inductive -> ctor` edges; total edge count with constructor links is slightly higher.*
+| Repository / Export | Raw `lean4export` Size | Clean-Room Bundle | Compression | Root Parity | `sorryAx` / `unsafe` |
+|---|---:|---:|---:|---:|---:|
+| `constantterm/gln` (`Results-solution.ndjson.zst`, 29 headlines) | `99.74 GB` uncompressed (`1.71B` lines) | `~1.2 MB` | `~83,000×` | `29/29` (`100%`) | `0` / `0` |
+| `anthropics/formal-math/lattices@6bb031d7` (385 theorems, full Solution) | `4.0 GB` (`75.69M` lines) | `507.8 KB` | `~8,260×` | `385/385` (`100%`, bit-identical Challenge & Solution) | `0` / `0` |
+| `openai/math@a2bbc6fd` (4 headline Challenges) | `444 MB` | `60.4 KB` | `~7,524×` | `7/7` (`100%`) | `0` / `0` |
+| `openai/math@a2bbc6fd` (3 `enable_nanoda=false` Solutions) | `684 MB` | `16.05 KB` | `~43,600×` | `6/6` (`100%`) | `0` / `0` |
 
 ## Quickstart
 
 ```bash
 uv venv
 uv pip install -e ".[dev]"
-pytest -v
+uv run pytest -v
 ```
 
-Run against a `lean4export 3.1.0` `.ndjson.zst` archive:
+### 1. Extract a `lean4export` DAG into DuckDB + Parquet
+
+Works with both `.ndjson.zst` and plain `.ndjson`, and accepts one or more Lean 4 `comparator.json` manifests via `--comparator-json`:
 
 ```bash
-lean4export-dag \
-  --zst-path path/to/Results-solution.ndjson.zst \
-  --db-path lean4export.duckdb \
-  --project-root path/to/gln \
-  --expected-sha256 c3072ccce91fe4e6e9cd4019a5508ec39d721cca6058f24f0f20f2fb586dc5c7 \
-  --targets Results.grandRiemann Results.shtukas_definition \
+lean4export-dag extract \
+  --zst-path path/to/export.ndjson.zst \
+  --comparator-json path/to/comparator.json \
+  --db-path warehouse.duckdb \
+  --parquet-dir warehouse_parquet \
+  --report-path extract_report.json \
   --workers 4
 ```
 
+Add `--init-tcb-tables` to initialize the optional `tcb_manifest`, `entrypoint_map`, and `audit_verdicts` tables for SQL recipes `09–11`.
+
+### 2. Build & Verify a Clean-Room Statement-Layer Bundle
+
+```bash
+lean4export-dag cleanroom \
+  --db-path warehouse.duckdb \
+  --comparator-json path/to/comparator.json \
+  --out-dir cleanroom_bundle \
+  --repo-url https://github.com/org/repo \
+  --commit-sha <git-sha> \
+  --toolchain leanprover/lean4:v4.34.1 \
+  --parity-sample-limit 0
+
+lean4export-dag verify-cleanroom --out-dir cleanroom_bundle
+```
+
+### 3. Run Audit SQL Recipes
+See [`queries/README.md`](./queries/README.md) for all 11 ready-to-run DuckDB SQL recipes covering statement cones, graph-only axioms, non-constructive choice sweeps (`Classical.choose` / `Exists.choose`), custom instance shadowing, namespace leaf breakdowns, TCB manifest diffs (including Lean `v4.31+` `_native.{native_decide,bv_decide,decide}` axioms), `partial_fixpoint` loop audits, and hardware architecture coverage matrices.
+
 ### Status Outcomes
-The JSON report emits explicit outcomes rather than silent passes:
-- `overall_status = "passed"`: whole-file axioms & safety passed (`axioms_in_export ⊆ {propext, Classical.choice, Quot.sound}`, `0` `unsafe`/`partial`), `0` `ie` lookup misses, and every `--targets` declaration was found with `0` missing dependencies and strictly allowed transitive axioms.
-- `overall_status = "not_checked"`: no `--targets` were supplied; whole-file axiom & safety checks still ran (any `sorryAx` or non-standard axiom in the export still fails with exit code `1`).
-- `overall_status = "incomplete"` / `"failed"`: exit code `1` (missing target, missing dependency in `dep_edges`, disallowed axiom such as `sorryAx`, hash mismatch, or truncated stream).
+The JSON extraction report emits explicit fail-closed outcomes:
+- `overall_status = "passed"`: whole-file axioms & safety passed (`axioms_in_export ⊆ permitted_axioms`, `0` `unsafe`/`partial`), `0` `ie` lookup misses, and every target declaration was found with `0` missing dependencies and strictly allowed transitive axioms.
+- `overall_status = "not_checked"`: no `--targets` / `--comparator-json` supplied; whole-file axiom & safety checks still ran.
+- `overall_status = "incomplete"` / `"failed"`: exit code `1` (missing target, missing dependency in `dep_edges`, disallowed axiom such as `sorryAx` or compiler-trust axioms, hash mismatch, or truncated stream).
 
 ## License
 MIT — authored by [LostInIntrospection](https://github.com/LostInIntrospection).
