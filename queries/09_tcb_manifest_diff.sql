@@ -33,7 +33,11 @@ FlaggedTCBItems AS (
         d.safety,
         CASE
             WHEN d.decl_id = 'sorryAx' THEN 'UNSOUND_SORRY_ESCAPE'
-            WHEN d.decl_id IN ('Lean.ofReduceBool', 'Lean.trustCompiler') THEN 'NATIVE_DECIDE_OR_BV_DECIDE_COMPILER_TRUST'
+            WHEN d.decl_id IN ('Lean.ofReduceBool', 'Lean.trustCompiler')
+              OR d.decl_id LIKE '%._native.native_decide.%'
+              OR d.decl_id LIKE '%._native.bv_decide.%'
+              OR d.decl_id LIKE '%._native.decide.%'
+            THEN 'NATIVE_DECIDE_OR_BV_DECIDE_COMPILER_TRUST'
             WHEN d.kind = 'axiom' AND d.decl_id NOT IN ('propext', 'Quot.sound', 'Classical.choice') THEN 'UNAUTHORIZED_AXIOM'
             WHEN d.kind = 'opaque' THEN 'UNAUTHORIZED_OPAQUE'
             WHEN d.safety = 'unsafe' THEN 'UNSAFE_PRIMITIVE'
