@@ -156,44 +156,55 @@ def _write_lf_csv_zst(path: pathlib.Path, header: list[str], rows: list[tuple[An
     return len(rows), len(compressed), sha256_bytes(compressed)
 
 
-def _compute_cone_stats_in_conn(
+def _batch_cone_stats_in_conn(
     conn: duckdb.DuckDBPyConnection,
-    root_decl: str,
+    roots: list[str],
     table_decl: str,
     table_edge: str,
     has_edge_source: bool,
     max_depth: int = 64,
-) -> tuple[int, int, int]:
-    """Return (raw_cone_nodes, non_compiler_nodes, unfiltered_simp_leaks) for one root."""
-    edge_filter = "AND e.edge_source = 'stage2_kernel_ndjson'" if has_edge_source else ""
-    row = conn.execute(
-        f"""
-        WITH RECURSIVE cone(decl_id, depth) AS (
-            SELECT ? AS decl_id, 0 AS depth
-            UNION
-            SELECT e.dst_decl_id, c.depth + 1
-            FROM cone c
-            JOIN {table_decl} ds ON ds.decl_id = c.decl_id
-            JOIN {table_edge} e
-              ON e.src_decl_id = c.decl_id
-             {edge_filter}
-            WHERE c.depth < ?
-              AND e.target_scope IN ('challenge', 'project', 'gln')
-              AND (
-                  (ds.kind = 'theorem' AND e.edge_role = 'type')
-                  OR ds.kind IN ('def', 'inductive', 'ctor', 'opaque', 'axiom', 'quot')
-              )
-        )
-        SELECT
-            COUNT(DISTINCT c.decl_id) AS raw_nodes,
-            COUNT(DISTINCT CASE WHEN NOT d.is_compiler_generated THEN c.decl_id END) AS non_comp_nodes,
-            COUNT(DISTINCT CASE WHEN c.decl_id LIKE '%\\_simp\\_%' ESCAPE '\\' THEN c.decl_id END) AS simp_leaks
-        FROM cone c
-        JOIN {table_decl} d ON d.decl_id = c.decl_id;
-        """,
-        [root_decl, max_depth],
-    ).fetchone()
-    return int(row[0] or 0), int(row[1] or 0), int(row[2] or 0)
+) -> dict[str, tuple[int, int, int]]:
+    """Compute (raw_cone_nodes, non_compiler_nodes, unfiltered_simp_leaks) for many roots in one pass."""
+    decl_meta: dict[str, tuple[str, bool]] = {}
+    for did, kind, is_comp in conn.execute(
+        f"SELECT decl_id, kind, is_compiler_generated FROM {table_decl};"
+    ).fetchall():
+        decl_meta[did] = (kind, bool(is_comp))
+
+    edge_filter = "WHERE edge_source = 'stage2_kernel_ndjson'" if has_edge_source else ""
+    stmt_adj: dict[str, list[str]] = {}
+    def_kinds = {"def", "inductive", "ctor", "opaque", "axiom", "quot"}
+    proj_scopes = set(PROJECT_SCOPES)
+    for src, dst, role, scope in conn.execute(
+        f"SELECT src_decl_id, dst_decl_id, edge_role, target_scope FROM {table_edge} {edge_filter};"
+    ).fetchall():
+        if scope not in proj_scopes:
+            continue
+        sm = decl_meta.get(src)
+        if sm is not None and ((sm[0] == "theorem" and role == "type") or sm[0] in def_kinds):
+            stmt_adj.setdefault(src, []).append(dst)
+
+    from collections import deque
+    out: dict[str, tuple[int, int, int]] = {}
+    for rt in roots:
+        if rt not in decl_meta:
+            out[rt] = (0, 0, 0)
+            continue
+        seen: set[str] = {rt}
+        queue: deque[tuple[str, int]] = deque([(rt, 0)])
+        while queue:
+            cur, depth = queue.popleft()
+            if depth >= max_depth:
+                continue
+            for nxt in stmt_adj.get(cur, ()):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    queue.append((nxt, depth + 1))
+        raw_n = sum(1 for d in seen if d in decl_meta)
+        non_comp_n = sum(1 for d in seen if d in decl_meta and not decl_meta[d][1])
+        simp_n = sum(1 for d in seen if d in decl_meta and "_simp_" in d)
+        out[rt] = (raw_n, non_comp_n, simp_n)
+    return out
 
 
 def verify_cleanroom_bundle(
@@ -513,11 +524,13 @@ def export_cleanroom_bundle(
             )
 
             parity_roots = seed_roots if parity_sample_limit <= 0 else seed_roots[:parity_sample_limit]
+            full_map = _batch_cone_stats_in_conn(conn, parity_roots, "declarations", "dep_edges", True, max_depth)
+            cr_map = _batch_cone_stats_in_conn(mem, parity_roots, "declarations_stmt", "dep_edges_stmt", False, max_depth)
             parity_mismatches: list[dict[str, Any]] = []
             total_simp_leaks = 0
             for rt in parity_roots:
-                full_stats = _compute_cone_stats_in_conn(conn, rt, "declarations", "dep_edges", True, max_depth)
-                cr_stats = _compute_cone_stats_in_conn(mem, rt, "declarations_stmt", "dep_edges_stmt", False, max_depth)
+                full_stats = full_map[rt]
+                cr_stats = cr_map[rt]
                 total_simp_leaks += cr_stats[2]
                 if full_stats != cr_stats:
                     parity_mismatches.append({

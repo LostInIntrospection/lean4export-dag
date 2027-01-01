@@ -1454,38 +1454,151 @@ def compute_stage1_vs_stage2_cone_diff(
     targets: tuple[str, ...] = ("Results.grandRiemann", "Results.shtukas_definition"),
     allowed_axioms: frozenset[str] = ALLOWED_AXIOMS,
 ) -> dict[str, Any]:
-    """Compare Stage 1 baseline cones vs. lossless Stage 2 statement cones + graph-only axioms."""
+    """Compare Stage 1 baseline cones vs. lossless Stage 2 statement cones + graph-only axioms.
+
+    When checking many targets (> 8), loads the compact Stage 2 adjacency map once in Python
+    for O(|V|+|E|) sub-second batch verification with exact parity against the per-target SQL CTE.
+    """
     baseline = json.loads(baseline_path.read_text(encoding="utf-8")) if baseline_path.exists() else {}
     conn = duckdb.connect(str(db_path), read_only=True)
     report: dict[str, Any] = {}
     try:
+        if len(targets) <= 8:
+            for target in targets:
+                t0 = time.perf_counter()
+                cone_res = compute_statement_cone_checked(conn, target, max_depth=64, limit=5000)
+                stmt_nodes = cone_res["nodes"]
+                stmt_ms = round((time.perf_counter() - t0) * 1000, 1)
+                ax_info = compute_graph_only_axioms(conn, target, allowed_axioms=allowed_axioms)
+
+                s2_ids = [n["decl_id"] for n in stmt_nodes]
+                s2_wings = sorted({n["wing_folder"] for n in stmt_nodes})
+
+                b = baseline.get(target, {})
+                s1_set = set(b.get("cone_ids", []))
+                s2_set = set(s2_ids)
+                report[target] = {
+                    "stage1": {
+                        "cone_count": len(s1_set),
+                        "cone_ms": b.get("cone_ms"),
+                        "wings": b.get("cone_wings", []),
+                    },
+                    "stage2_statement_cone": {
+                        "found": cone_res["found"],
+                        "raw_cone_count": cone_res["raw_count"],
+                        "cone_count": len(s2_set),
+                        "truncated": cone_res["truncated"],
+                        "cone_ms": stmt_ms,
+                        "wings": s2_wings,
+                        "unfiltered_simp_leaks": cone_res["unfiltered_simp_leaks"],
+                    },
+                    "stage2_graph_axioms": ax_info,
+                    "diff": {
+                        "shared_count": len(s1_set & s2_set),
+                        "only_in_stage1_count": len(s1_set - s2_set),
+                        "only_in_stage2_count": len(s2_set - s1_set),
+                        "shared_sample": sorted(s1_set & s2_set)[:15],
+                        "only_in_stage1_sample": sorted(s1_set - s2_set)[:15],
+                        "only_in_stage2_sample": sorted(s2_set - s1_set)[:15],
+                    },
+                }
+            return report
+
+        # Fast batched in-memory graph traversal for large comparator suites (e.g. 385+ targets)
+        decl_meta: dict[str, tuple[str, str, str, bool]] = {}
+        for did, kind, safety, wing, is_comp in conn.execute(
+            "SELECT decl_id, kind, safety, wing_folder, is_compiler_generated FROM declarations WHERE ingest_stage = 2;"
+        ).fetchall():
+            decl_meta[did] = (kind, safety, wing, bool(is_comp))
+
+        all_adj: dict[str, list[str]] = {}
+        stmt_adj: dict[str, list[str]] = {}
+        stmt_def_kinds = {"def", "inductive", "ctor", "opaque", "axiom", "quot"}
+        stmt_def_roles = {"type", "value", "inductive_type", "ctor", "quot"}
+        proj_scopes = {"challenge", "project", "gln"}
+        for src, dst, role, scope in conn.execute(
+            "SELECT src_decl_id, dst_decl_id, edge_role, target_scope FROM dep_edges WHERE edge_source = 'stage2_kernel_ndjson';"
+        ).fetchall():
+            all_adj.setdefault(src, []).append(dst)
+            if scope in proj_scopes:
+                smeta = decl_meta.get(src)
+                if smeta is not None:
+                    skind = smeta[0]
+                    if (skind == "theorem" and role == "type") or (skind in stmt_def_kinds and role in stmt_def_roles):
+                        stmt_adj.setdefault(src, []).append(dst)
+
         for target in targets:
             t0 = time.perf_counter()
-            cone_res = compute_statement_cone_checked(conn, target, max_depth=64, limit=5000)
-            stmt_nodes = cone_res["nodes"]
-            stmt_ms = round((time.perf_counter() - t0) * 1000, 1)
-            ax_info = compute_graph_only_axioms(conn, target, allowed_axioms=allowed_axioms)
+            if target not in decl_meta:
+                ax_info = {
+                    "decl_id": target, "found": False, "status": "failed", "axioms": [],
+                    "missing_dependencies": [], "axioms_verified_via_graph_traversal": False,
+                    "axioms_strictly_allowed": False, "unsafe_or_partial": [],
+                    "error": "declaration_not_found", "elapsed_ms": 0.0,
+                }
+                report[target] = {
+                    "stage1": {"cone_count": 0, "cone_ms": None, "wings": []},
+                    "stage2_statement_cone": {
+                        "found": False, "raw_cone_count": 0, "cone_count": 0,
+                        "truncated": False, "cone_ms": 0.0, "wings": [], "unfiltered_simp_leaks": 0,
+                    },
+                    "stage2_graph_axioms": ax_info,
+                    "diff": {"shared_count": 0, "only_in_stage1_count": 0, "only_in_stage2_count": 0,
+                             "shared_sample": [], "only_in_stage1_sample": [], "only_in_stage2_sample": []},
+                }
+                continue
 
-            s2_ids = [n["decl_id"] for n in stmt_nodes]
-            s2_wings = sorted({n["wing_folder"] for n in stmt_nodes})
+            # 1. Statement cone BFS (depth < 64, shortest-path exact parity with SQL CTE)
+            from collections import deque
+            stmt_seen: set[str] = {target}
+            frontier: deque[tuple[str, int]] = deque([(target, 0)])
+            while frontier:
+                cur, depth = frontier.popleft()
+                if depth >= 64:
+                    continue
+                for nxt in stmt_adj.get(cur, ()):
+                    if nxt not in stmt_seen:
+                        stmt_seen.add(nxt)
+                        frontier.append((nxt, depth + 1))
+
+            unfiltered_simp = sum(1 for d in stmt_seen if "_simp_" in d)
+            non_comp = [d for d in stmt_seen if d in decl_meta and not decl_meta[d][3]]
+            s2_wings = sorted({decl_meta[d][2] for d in non_comp})
+            stmt_ms = round((time.perf_counter() - t0) * 1000, 1)
+
+            # 2. Full transitive axiom + safety + missing-dep DFS (unlimited depth!)
+            t_ax = time.perf_counter()
+            reach: set[str] = {target}
+            stack = [target]
+            while stack:
+                cur = stack.pop()
+                for nxt in all_adj.get(cur, ()):
+                    if nxt not in reach:
+                        reach.add(nxt)
+                        stack.append(nxt)
+            missing_deps = sorted(d for d in reach if d not in decl_meta)
+            axioms = sorted(d for d in reach if d in decl_meta and decl_meta[d][0] == "axiom")
+            unsafe_or_partial = sorted(d for d in reach if d in decl_meta and decl_meta[d][1] in ("unsafe", "partial"))
+            strictly_allowed = (not missing_deps) and (not unsafe_or_partial) and set(axioms).issubset(allowed_axioms)
+            status = "incomplete" if missing_deps else ("passed" if strictly_allowed else "failed")
+            ax_info = {
+                "decl_id": target, "found": True, "status": status, "axioms": axioms,
+                "missing_dependencies": missing_deps,
+                "axioms_verified_via_graph_traversal": not missing_deps,
+                "axioms_strictly_allowed": strictly_allowed,
+                "unsafe_or_partial": unsafe_or_partial,
+                "elapsed_ms": round((time.perf_counter() - t_ax) * 1000, 1),
+            }
 
             b = baseline.get(target, {})
             s1_set = set(b.get("cone_ids", []))
-            s2_set = set(s2_ids)
+            s2_set = set(non_comp)
             report[target] = {
-                "stage1": {
-                    "cone_count": len(s1_set),
-                    "cone_ms": b.get("cone_ms"),
-                    "wings": b.get("cone_wings", []),
-                },
+                "stage1": {"cone_count": len(s1_set), "cone_ms": b.get("cone_ms"), "wings": b.get("cone_wings", [])},
                 "stage2_statement_cone": {
-                    "found": cone_res["found"],
-                    "raw_cone_count": cone_res["raw_count"],
-                    "cone_count": len(s2_set),
-                    "truncated": cone_res["truncated"],
-                    "cone_ms": stmt_ms,
-                    "wings": s2_wings,
-                    "unfiltered_simp_leaks": cone_res["unfiltered_simp_leaks"],
+                    "found": True, "raw_cone_count": len(stmt_seen), "cone_count": len(s2_set),
+                    "truncated": False, "cone_ms": stmt_ms, "wings": s2_wings,
+                    "unfiltered_simp_leaks": unfiltered_simp,
                 },
                 "stage2_graph_axioms": ax_info,
                 "diff": {
