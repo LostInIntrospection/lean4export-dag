@@ -74,8 +74,42 @@ CREATE TABLE IF NOT EXISTS dep_edges (
 """
 
 
+TCB_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS tcb_manifest (
+    decl_id          VARCHAR PRIMARY KEY,
+    tcb_category     VARCHAR NOT NULL,
+    target_arch      VARCHAR NOT NULL DEFAULT 'ALL',
+    justification    VARCHAR NOT NULL,
+    reviewer_signoff VARCHAR NOT NULL,
+    pinned_commit    VARCHAR NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS entrypoint_map (
+    entrypoint_id    VARCHAR PRIMARY KEY,
+    fips_algorithm   VARCHAR NOT NULL,
+    rust_symbol      VARCHAR NOT NULL,
+    lean_decl_id     VARCHAR NOT NULL,
+    spec_theorem_id  VARCHAR NOT NULL,
+    target_arch      VARCHAR NOT NULL DEFAULT 'ALL'
+);
+
+CREATE TABLE IF NOT EXISTS audit_verdicts (
+    verdict_id       VARCHAR PRIMARY KEY,
+    entrypoint_id    VARCHAR NOT NULL,
+    verdict_status   VARCHAR NOT NULL,
+    details          VARCHAR NOT NULL,
+    recorded_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+"""
+
+
 def init_schema(conn: duckdb.DuckDBPyConnection) -> None:
     conn.execute(SCHEMA_SQL)
+
+
+def init_tcb_schema(conn: duckdb.DuckDBPyConnection) -> None:
+    """Initialize optional Verification-Facade / TCB governance tables."""
+    conn.execute(TCB_SCHEMA_SQL)
 
 
 def is_compiler_generated_name(decl_id: str, rel_path: str = "") -> bool:
@@ -1169,6 +1203,7 @@ def _ensure_stage2_columns(conn: duckdb.DuckDBPyConnection) -> None:
 def load_stage2_parquet_into_duckdb(
     db_path: Path = DEFAULT_DB_PATH,
     parquet_dir: Path = DEFAULT_PARQUET_DIR,
+    init_tcb_tables: bool = False,
 ) -> dict[str, Any]:
     """Load lossless Stage 2 Parquet into DuckDB with NO hardcoded global axiom stamping (spec)."""
     t0 = time.perf_counter()
@@ -1181,6 +1216,8 @@ def load_stage2_parquet_into_duckdb(
         conn.execute("PRAGMA threads=8;")
         init_schema(conn)
         _ensure_stage2_columns(conn)
+        if init_tcb_tables:
+            init_tcb_schema(conn)
 
         # Upsert declarations with EMPTY axiom_set for non-axioms (spec: graph traversal ONLY!)
         conn.execute(f"""
@@ -1643,6 +1680,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--expected-sha256", type=str, default=None, help="Optional expected uncompressed SHA-256 hex digest.")
     parser.add_argument("--skip-pass1", action="store_true")
     parser.add_argument("--skip-duckdb", action="store_true")
+    parser.add_argument("--init-tcb-tables", action="store_true", help="Initialize optional tcb_manifest, entrypoint_map, and audit_verdicts tables in DuckDB.")
     args = parser.parse_args(argv)
 
     comparator_meta = None
@@ -1689,6 +1727,7 @@ def main(argv: list[str] | None = None) -> int:
         duck_report = load_stage2_parquet_into_duckdb(
             db_path=args.db_path,
             parquet_dir=args.parquet_dir,
+            init_tcb_tables=args.init_tcb_tables,
         )
         if effective_targets:
             cone_diff = compute_stage1_vs_stage2_cone_diff(
