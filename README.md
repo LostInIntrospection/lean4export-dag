@@ -1,14 +1,14 @@
 # lean4export-dag
 
-Lossless, bounded-RAM streaming extractor, universal clean-room statement-layer compressor, and Trust-Computing-Base (TCB) SQL auditor for **Lean 4 `lean4export 3.1.0`** (`.ndjson.zst` and plain `.ndjson`) kernel exports.
+Bounded-RAM streaming constant-dependency DAG extractor, clean-room statement-graph projection tool, and Trust-Computing-Base (TCB) SQL auditor for **Lean 4 `lean4export 3.1.0`** (`.ndjson.zst` and plain `.ndjson`) kernel exports.
 
 ## Why Use `lean4export-dag`?
-Standalone kernel checkers (such as Lean's paranoid kernel and `nanoda`) verify that proofs typecheck, **not** whether the theorem statements in a large Lean formalization mean what their names suggest, nor whether a verified software implementation hides `native_decide` / `bv_decide` compiler-trust axioms or unverified FFI/hardware boundaries.
+Standalone kernel checkers (such as Lean's paranoid kernel and `nanoda`) verify that proofs typecheck, **not** whether the theorem statements in a large Lean formalization mean what their names suggest, nor whether a verified software implementation relies on `native_decide` / `bv_decide` compiler-trust axioms or unverified FFI/hardware boundaries.
 
-`lean4export-dag` converts massive `lean4export 3.1.0` kernel exports (from hundreds of megabytes up to **100 GB / 1.71 billion lines**) into a queryable DuckDB/Parquet dependency graph and deterministic, verifiable **clean-room statement-layer bundles** (typically **3,000×–83,000× smaller** than the raw proof export) so reviewers can audit:
-- **Exact statement cones (`compute_statement_cone`):** every project definition, type, and constructor a theorem statement depends on (type-only from theorems, type+value through defs, zero proof-term noise, zero `_simp_*` leaks).
+`lean4export-dag` converts massive `lean4export 3.1.0` kernel exports (from hundreds of megabytes up to **100 GB / 1.71 billion lines**) into a queryable DuckDB/Parquet constant-dependency graph and compact **clean-room statement-graph bundles** (typically **3,000×–83,000× smaller** than the raw `lean4export` stream by projecting down to statement-reachable declaration IDs and dependency edges while stripping expression terms and proof bodies) so reviewers can audit:
+- **Exact statement cones (`compute_statement_cone`):** every project definition, type, and constructor a theorem statement transitively depends on (type-only from theorems, type+value through defs, zero proof-term noise, zero `_simp_*` leaks), guiding human specialists to the exact `.lean` definitions that require semantic review.
 - **Graph-only transitive axioms (`compute_graph_only_axioms`):** computed strictly by walking `dep_edges` to `kind = 'axiom'` leaves (catching `sorryAx`, custom axioms, and Lean 4.31+ `_native.{native_decide,bv_decide,decide}` compiler-trust axioms).
-- **Clean-room statement-layer bundles (`cleanroom` / `verify-cleanroom`):** deterministic Zstd-compressed CSV subgraphs (`declarations_stmt.csv.zst`, `dep_edges_stmt.csv.zst`), `MANIFEST.json`, and `SHA256SUMS` with 100% statement-cone parity verification and fail-closed path/sanitization checks.
+- **Clean-room statement-graph projections (`cleanroom` / `verify-cleanroom`):** deterministic Zstd-compressed CSV subgraphs (`declarations_stmt.csv.zst`, `dep_edges_stmt.csv.zst`), `MANIFEST.json` (recording `.olean` scope provenance and `source_export_proof_status`), and `SHA256SUMS`. *(Note: clean-room bundles project the dependency graph only—they are not reversible compression of Lean expressions or proofs—and `verify-cleanroom` verifies offline bundle self-consistency, schema, zero orphans, and SHA-256 checksums without re-invoking Lean.)*
 - **Verification-Facade & TCB Governance (`--init-tcb-tables` + Recipes `09–11`):** optional DuckDB tables (`tcb_manifest`, `entrypoint_map`, `audit_verdicts`) for auditing production Lean / Aeneas / FFI verification surfaces.
 
 ## Architecture (9 Bytes per `ie` Node)
@@ -21,12 +21,12 @@ Standalone kernel checkers (such as Lean's paranoid kernel and `nanoda`) verify 
 
 ## Verified Cross-Ecosystem Benchmarks
 
-| Repository / Export | Raw `lean4export` Size | Clean-Room Bundle | Compression | Root Parity | `sorryAx` / `unsafe` |
-|---|---:|---:|---:|---:|---:|
-| `constantterm/gln` (`Results-solution.ndjson.zst`, 29 headlines) | `99.74 GB` uncompressed (`1.71B` lines) | `~1.2 MB` | `~83,000×` | `29/29` (`100%`) | `0` / `0` |
-| `anthropics/formal-math/lattices@6bb031d7` (385 theorems, full Solution) | `4.0 GB` (`75.69M` lines) | `511.5 KB` (`5,970` decls, `111,120` edges) | `~8,200×` | `385/385` (`100%`, bit-identical Challenge & Solution) | `0` / `0` |
-| `openai/math@a2bbc6fd` (4 headline Challenges) | `444 MB` | `60.4 KB` | `~7,524×` | `7/7` (`100%`) | `0` / `0` |
-| `openai/math@a2bbc6fd` (3 `enable_nanoda=false` Solutions) | `684 MB` | `16.05 KB` | `~43,600×` | `6/6` (`100%`) | `0` / `0` |
+| Repository / Export | Raw `lean4export` Size | Statement-Graph Bundle | Size Reduction | Root Parity | Source Export Proof Status |
+|---|---:|---:|---:|---:|---|
+| `constantterm/gln` (`Results-solution.ndjson.zst`, 29 headlines) | `99.74 GB` uncompressed (`1.71B` lines) | `~1.2 MB` | `~83,000×` | `29/29` (`100%`) | Full Solution (`0 sorryAx`, `0 unsafe`) |
+| `anthropics/formal-math/lattices@6bb031d7` (385 theorems, full Solution, `.olean` provenance) | `4.0 GB` (`75.69M` lines) | `511.5 KB` (`5,970` decls, `111,120` edges) | `~8,200×` | `385/385` (`100%`, bit-identical CSVs across Challenge & Solution) | Full Solution (`0 sorryAx`, `0 unsafe`) |
+| `openai/math@a2bbc6fd` (4 headline `ComparatorChallenges`, `.olean` provenance) | `444 MB` | `61.9 KB` (`1,100` decls, `11,516` edges) | `~7,500×` | `7/7` (`100%`) | **Challenge stubs (`sorryAx` placeholders — statements only)** |
+| `openai/math@a2bbc6fd` (3 `enable_nanoda=false` Solutions, `.olean` provenance) | `684 MB` | `16.5 KB` (`499` decls, `3,080` edges) | `~43,000×` | `6/6` (`100%`) | Full Solution (`0 sorryAx`, `0 unsafe`) |
 
 ## Quickstart
 

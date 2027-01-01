@@ -1,9 +1,10 @@
-"""Deterministic clean-room statement-layer exporter and fail-closed verification gate.
+"""Deterministic clean-room statement-graph projection exporter and offline bundle integrity gate.
 
-Extracts ONLY the compiled statement-layer dependency subgraph (`declarations_stmt.csv.zst`,
-`dep_edges_stmt.csv.zst`) for any set of Lean 4 comparator manifests or explicit root targets,
-cross-verifies 100% statement-cone parity against the full DuckDB warehouse, writes
-`MANIFEST.json` + `SHA256SUMS`, and enforces fail-closed sanitization and checksum checks.
+Projects ONLY the compiled statement-layer constant-dependency subgraph (`declarations_stmt.csv.zst`,
+`dep_edges_stmt.csv.zst` — stripping expression terms and proof bodies) for any set of Lean 4
+comparator manifests or explicit root targets, cross-verifies 100% statement-cone parity against the
+DuckDB warehouse, records the source export's axiom/proof status in `MANIFEST.json` + `SHA256SUMS`,
+and enforces fail-closed offline integrity, schema, orphan-edge, and sanitization checks.
 """
 
 from __future__ import annotations
@@ -390,6 +391,8 @@ def export_cleanroom_bundle(
     conn = duckdb.connect(str(db_path), read_only=True)
     scope_mode = "namespace_heuristic"
     custom_defs_in_lib_ns: list[str] = []
+    warehouse_axioms: list[str] = []
+    proof_status = "unknown"
     try:
         try:
             row = conn.execute("SELECT value FROM warehouse_meta WHERE key = 'scope_classification';").fetchone()
@@ -397,6 +400,18 @@ def export_cleanroom_bundle(
                 scope_mode = str(row[0])
         except Exception:
             pass
+        warehouse_axioms = [
+            r[0]
+            for r in conn.execute(
+                "SELECT DISTINCT decl_id FROM declarations WHERE ingest_stage = 2 AND kind = 'axiom' ORDER BY decl_id ASC;"
+            ).fetchall()
+        ]
+        if "sorryAx" in warehouse_axioms:
+            proof_status = "challenge_stubs_contains_sorryAx"
+        elif set(warehouse_axioms).issubset(DEFAULT_ALLOWED_AXIOMS):
+            proof_status = "verified_standard_axioms_zero_sorryAx"
+        else:
+            proof_status = "custom_or_compiler_axioms_zero_sorryAx"
         # Check every seed root exists in Stage 2 declarations (fail-closed!)
         placeholders = ",".join(["?"] * len(seed_roots))
         present = {
@@ -585,11 +600,14 @@ def export_cleanroom_bundle(
 
     manifest_obj = {
         "schema_version": "cleanroom-stmt-v2",
+        "artifact_type": "statement_dependency_graph_projection_no_expr_terms",
         "generated_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "target_repository": repo_url,
         "commit_sha": commit_sha,
         "toolchain": toolchain,
         "scope_classification": scope_mode,
+        "source_export_proof_status": proof_status,
+        "source_warehouse_axioms": warehouse_axioms,
         "custom_defs_in_library_namespaces_count": len(custom_defs_in_lib_ns),
         "custom_defs_in_library_namespaces": custom_defs_in_lib_ns,
         "comparator_manifests": manifest_info["manifests"],
@@ -673,7 +691,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def verify_main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Fail-closed verification gate for a clean-room statement bundle.")
+    parser = argparse.ArgumentParser(
+        description="Offline bundle integrity check (SHA-256 checksums, CSV schema, zero orphan edges, scope & sanitization checks; does not re-run Lean)."
+    )
     parser.add_argument("--out-dir", type=pathlib.Path, required=True)
     parser.add_argument("--blocklist", type=pathlib.Path, default=None)
     args = parser.parse_args(argv)

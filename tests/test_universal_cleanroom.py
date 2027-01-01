@@ -266,6 +266,8 @@ def test_module_map_provenance_handles_reopened_mathlib_namespaces_and_core_spli
 
     manifest = json.loads((out_dir / "MANIFEST.json").read_text(encoding="utf-8"))
     assert manifest["scope_classification"] == "lean_olean_provenance"
+    assert manifest["source_export_proof_status"] == "verified_standard_axioms_zero_sorryAx"
+    assert manifest["artifact_type"] == "statement_dependency_graph_projection_no_expr_terms"
     assert manifest["custom_defs_in_library_namespaces"] == ["PMF.prob"]
 
     vres = verify_cleanroom_bundle(out_dir)
