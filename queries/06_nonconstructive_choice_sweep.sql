@@ -59,6 +59,7 @@ JOIN dep_edges e
 WHERE e.dst_decl_id IN (
     'Classical.epsilon',
     'Classical.choose',
+    'Exists.choose',
     'Classical.indefiniteDescription',
     'Nonempty.some',
     'Quot.out'
