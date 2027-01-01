@@ -17,7 +17,12 @@ EntrypointSorry AS (
     SELECT
         entrypoint_id,
         BOOL_OR(decl_id = 'sorryAx') AS has_sorry,
-        BOOL_OR(decl_id IN ('Lean.ofReduceBool', 'Lean.trustCompiler')) AS uses_compiler_trust
+        BOOL_OR(
+            decl_id IN ('Lean.ofReduceBool', 'Lean.trustCompiler')
+            OR decl_id LIKE '%._native.native_decide.%'
+            OR decl_id LIKE '%._native.bv_decide.%'
+            OR decl_id LIKE '%._native.decide.%'
+        ) AS uses_compiler_trust
     FROM SpecReach
     GROUP BY entrypoint_id
 ),
